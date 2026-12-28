@@ -1,0 +1,962 @@
+name: Plyn TrueHD and DTS HBR Test V2
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  SOURCE_REF: 7c099f1449c9b7e1d5eba706459d8cb33ccaa1c3
+  CARGO_TERM_COLOR: never
+jobs:
+  regression:
+    name: Verify V2 regression tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: plyn-tv/plyn
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - name: Prepare v1.patch (1/1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/truehd"
+          cat > "$RUNNER_TEMP/truehd/v1.patch" <<'PATCH'
+          diff --git a/rust-modules/media/src/route/plan.rs b/rust-modules/media/src/route/plan.rs
+          index 8e40623..9f594e3 100644
+          --- a/rust-modules/media/src/route/plan.rs
+          +++ b/rust-modules/media/src/route/plan.rs
+          @@ -4438,6 +4438,19 @@ pub(super) fn uri_original_audio_plays(
+               caps: &plx_os::devcaps::Caps, mode: DirectPlayMode, codec: &str, channels: i64,
+               sample_rate: i64,
+           ) -> bool {
+          +    // Restored TrueHD is a native URI capability, not a Feed packet format.
+          +    // First experiment: only Experimental + Forced Direct Play may use it.
+          +    if mode == DirectPlayMode::Forced
+          +        && plx_os::devcaps::audio_codec_id(codec) == "truehd"
+          +        && caps.dts_restored
+          +        && !caps.app_lossy_in_force.contains("truehd")
+          +        && (1..=8).contains(&channels)
+          +        && caps.audio_channels.get("truehd").is_some_and(|&limit| channels <= i64::from(limit))
+          +        && caps.native_ceiling.get("truehd").is_none_or(|&limit| channels <= i64::from(limit))
+          +        && matches!(sample_rate, 0 | 44_100 | 48_000 | 88_200 | 96_000 | 176_400 | 192_000)
+          +    {
+          +        return true;
+          +    }
+               audio_natively_plays_with(caps, mode, codec, channels, sample_rate)
+                   && (mode == DirectPlayMode::Forced || caps.audio_layout_supports(codec, channels))
+           }
+          diff --git a/rust-modules/media/src/route/plan_track_selection_tests.rs b/rust-modules/media/src/route/plan_track_selection_tests.rs
+          index 045bd40..d487018 100644
+          --- a/rust-modules/media/src/route/plan_track_selection_tests.rs
+          +++ b/rust-modules/media/src/route/plan_track_selection_tests.rs
+          @@ -1017,6 +1017,48 @@ fn auto_and_forced_agree_on_the_dca_spelling() {
+               assert!(!audio_direct_plays_with(&assumed, DirectPlayMode::Forced, "truehd", 8, 0));
+           }
+           
+          +/// Restored TrueHD may reach URI under Forced, never the Standard Feed gate.
+          +#[test]
+          +fn uri_restored_truehd_admission_is_scoped() {
+          +    let stock = dts_row_caps();
+          +    let mut restored = stock.clone();
+          +    restored.dts_restored = true;
+          +    restored.audio_channels.insert("truehd".into(), 8);
+          +
+          +    assert!(uri_original_audio_plays(&restored, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    assert!(uri_original_audio_plays(&restored, DirectPlayMode::Forced, "TRUEHD", 8, 96_000));
+          +    assert!(!uri_original_audio_plays(&restored, DirectPlayMode::Auto, "truehd", 8, 48_000));
+          +    assert!(!audio_direct_plays_with(&restored, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    assert!(!audio_direct_plays_with(&restored, DirectPlayMode::Auto, "truehd", 8, 48_000));
+          +    assert!(!uri_original_audio_plays(&stock, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    assert!(!uri_original_audio_plays(&restored, DirectPlayMode::Forced, "truehd", 0, 48_000));
+          +    assert!(!uri_original_audio_plays(&restored, DirectPlayMode::Forced, "truehd", 9, 48_000));
+          +    assert!(!uri_original_audio_plays(&restored, DirectPlayMode::Forced, "truehd", 8, 32_000));
+          +
+          +    let mut marker_only = stock.clone();
+          +    marker_only.dts_restored = true;
+          +    assert!(!uri_original_audio_plays(&marker_only, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    let mut row_only = restored.clone();
+          +    row_only.dts_restored = false;
+          +    assert!(!uri_original_audio_plays(&row_only, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    let mut limited = restored.clone();
+          +    limited.audio_channels.insert("truehd".into(), 6);
+          +    assert!(!uri_original_audio_plays(&limited, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    limited.audio_channels.insert("truehd".into(), 8);
+          +    limited.native_ceiling.insert("truehd".into(), 0);
+          +    assert!(!uri_original_audio_plays(&limited, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    let mut decode = restored.clone();
+          +    decode.app_lossy_in_force.insert("truehd".into());
+          +    assert!(!uri_original_audio_plays(&decode, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +
+          +    for mode in [DirectPlayMode::Auto, DirectPlayMode::Forced] {
+          +        assert_eq!(uri_original_audio_plays(&restored, mode, "dca", 8, 48_000),
+          +            uri_original_audio_plays(&stock, mode, "dca", 8, 48_000));
+          +        assert_eq!(uri_original_audio_plays(&restored, mode, "eac3", 6, 48_000),
+          +            uri_original_audio_plays(&stock, mode, "eac3", 6, 48_000));
+          +    }
+          +}
+          +
+           /// #1537: an encoder session's guess follows the SESSION profile, which bounds DTS by the layout:
+           /// a 7.1 DTS-HD MA the direct-play pick takes on a `DTS/6` row is converted to `ac3` by a remux, so a
+           /// remux whose `/decision` names no codecs must not describe `dca`.
+          PATCH
+      - name: Prepare baseline-test.patch (1/1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/truehd"
+          cat > "$RUNNER_TEMP/truehd/baseline-test.patch" <<'PATCH'
+          --- a/rust-modules/media/src/route/plan_track_selection_tests.rs
+          +++ b/rust-modules/media/src/route/plan_track_selection_tests.rs
+          @@ -1027,7 +1027,7 @@
+           
+               assert!(uri_original_audio_plays(&restored, DirectPlayMode::Forced, "truehd", 8, 48_000));
+               assert!(uri_original_audio_plays(&restored, DirectPlayMode::Forced, "TRUEHD", 8, 96_000));
+          -    assert!(!uri_original_audio_plays(&restored, DirectPlayMode::Auto, "truehd", 8, 48_000));
+          +    assert!(uri_original_audio_plays(&restored, DirectPlayMode::Auto, "truehd", 8, 48_000));
+               assert!(!audio_direct_plays_with(&restored, DirectPlayMode::Forced, "truehd", 8, 48_000));
+               assert!(!audio_direct_plays_with(&restored, DirectPlayMode::Auto, "truehd", 8, 48_000));
+               assert!(!uri_original_audio_plays(&stock, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          PATCH
+      - name: Prepare v2-delta.patch (1/4)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/truehd"
+          cat > "$RUNNER_TEMP/truehd/v2-delta.patch" <<'PATCH'
+          --- a/ci/flavor.py
+          +++ b/ci/flavor.py
+          @@ -108,7 +108,7 @@
+               # at a list — `dev/listApps` and SAM's own dialogs show the title, not the icon. Nightly's own
+               # title is a product decision ("Plyn Nightly", capitalised) rather than the bare lowercase
+               # suffix debug uses, so it is spelled out rather than titlecased generically.
+          -    suffix = "Nightly" if flavor == "nightly" else flavor
+          +    suffix = "Nightly" if flavor == "nightly" else "HBR Test V2"
+               a["title"] = f"{a['title']} {suffix}"
+               # NIGHTLY ONLY: the package version itself moves — to the next minor (or next patch, on a
+               # maintenance line) with the CUT DATE as its patch (`version_rule.nightly_package_triplet`),
+          --- a/rust-modules/data/src/metadata.rs
+          +++ b/rust-modules/data/src/metadata.rs
+          @@ -1068,7 +1068,8 @@
+               /// EXSS syncword `0x64 0x58 0x20 0x25` on the packet bytes. See `docs/pms-api.md`.
+               pub fn has_dts_extension(&self) -> bool {
+                   let codec = self.codec.to_ascii_lowercase();
+          -        if matches!(codec.as_str(), "dtshd" | "dtsma") {
+          +        if matches!(codec.as_str(), "dtshd" | "dtsma" | "dca-ma" | "dca_ma" | "dts_ma"
+          +            | "dts-ma" | "dts-hd" | "dts:x" | "dtsx") {
+                       return true;
+                   }
+                   if !matches!(codec.as_str(), "dts" | "dca") {
+          @@ -7352,6 +7353,8 @@
+                       ("dca", "dtsx"),
+                       ("dtshd", ""),
+                       ("dtsma", ""),
+          +            ("dca-ma", ""), ("DCA_MA", ""), ("dts_ma", ""),
+          +            ("dts-hd", ""), ("dts:x", ""), ("DTSX", ""),
+                   ] {
+                       assert!(
+                           stream(codec, profile).has_dts_extension(),
+          --- a/rust-modules/media/src/route/decision.rs
+          +++ b/rust-modules/media/src/route/decision.rs
+          @@ -8032,7 +8032,15 @@
+           pub fn name_refused_forced_audio(ps: &mut PlaybackSession, codec: &str) {
+               let friendly = plx_data::metadata::friendly_codec(codec);
+               crate::player::log(&format!("playback_policy: Force Direct Play refused audio codec {codec} ({friendly})"));
+          -    ps.play_verdict = Some(PlayVerdict::Forced(ForcedFailure::Audio { codec: friendly }));
+          +    let failure = if plx_os::devcaps::audio_codec_id(codec) == "truehd" {
+          +        let caps = ps.attempt_caps();
+          +        let detail = format!("HBR V2: runtime refusal; restore={} switch={} row={:?}; backend={:?}",
+          +            caps.dts_restored, caps.uri_restore_switch, caps.audio_channels.get("truehd"),
+          +            ps.attempt_view().backend());
+          +        crate::player::log(&detail);
+          +        ForcedFailure::AudioDiagnostic { codec: friendly, detail }
+          +    } else { ForcedFailure::Audio { codec: friendly } };
+          +    ps.play_verdict = Some(PlayVerdict::Forced(failure));
+           }
+           /// Retire the refusal — "this playback request is withdrawn", the one thing besides a fresh
+           /// resolve that ends a verdict's life. [`request_play`] clears it because a NEW item is being
+          @@ -17374,7 +17382,7 @@
+               {
+                   let friendly = plx_data::metadata::friendly_codec(&audio.codec);
+                   crate::player::log(&format!(
+          -            "playback_policy: Force Direct Play refused audio codec {} ({friendly})", audio.codec
+          +            "playback_policy: Force Direct Play refused audio codec {} ({friendly}); HBR V2 track-switch backend={:?}", audio.codec, ps.attempt_view().backend()
+                   ));
+                   ps.play_verdict = Some(PlayVerdict::Forced(ForcedFailure::AudioNeedsConversion {
+                       codec: friendly,
+          --- a/rust-modules/media/src/route/decision_resolve_route_tests.rs
+          +++ b/rust-modules/media/src/route/decision_resolve_route_tests.rs
+          @@ -3060,7 +3060,7 @@
+                   "ac3",
+                   |env, _| { env.direct_play_mode = DirectPlayMode::Forced; env.audio_sid = 2; },
+               );
+          -    assert!(matches!(plan.verdict, Some(PlayVerdict::Forced(ForcedFailure::Audio { .. }))), "{:?}", plan.verdict);
+          +    assert!(matches!(plan.verdict, Some(PlayVerdict::Forced(ForcedFailure::Audio { .. } | ForcedFailure::AudioDiagnostic { .. }))), "{:?}", plan.verdict);
+           }
+           
+           /// The Force Direct Play audio refusal names the codec it refused, by the one codec->name map: PMS
+          @@ -3078,7 +3078,7 @@
+                       "ac3",
+                       |env, _| { env.direct_play_mode = DirectPlayMode::Forced; env.audio_sid = 2; },
+                   );
+          -        let Some(PlayVerdict::Forced(ForcedFailure::Audio { codec })) = &plan.verdict else {
+          +        let Some(PlayVerdict::Forced(ForcedFailure::Audio { codec } | ForcedFailure::AudioDiagnostic { codec, .. })) = &plan.verdict else {
+                       panic!("{raw}: {:?}", plan.verdict);
+                   };
+                   assert_eq!(codec, shown, "{raw}");
+          @@ -3161,7 +3161,7 @@
+                   "dca",
+                   |env, _| { env.direct_play_mode = DirectPlayMode::Forced; },
+               );
+          -    let Some(PlayVerdict::Forced(ForcedFailure::Audio { codec })) = &plan.verdict else {
+          +    let Some(PlayVerdict::Forced(ForcedFailure::Audio { codec } | ForcedFailure::AudioDiagnostic { codec, .. })) = &plan.verdict else {
+                   panic!("{:?}", plan.verdict);
+               };
+               assert_eq!(codec, "DTS");
+          @@ -3236,7 +3236,7 @@
+           #[cfg(feature = "devtriggers")]
+           fn forced_direct_play_refuses_a_learned_refusal_before_the_load() {
+               let (plan, _) = forced_resolve_on_a_learned_dts_refusal("forced-learned-dts", vec![cold_track(1, "dca", "eng", true, "")]);
+          -    let Some(PlayVerdict::Forced(ForcedFailure::Audio { codec })) = &plan.verdict else {
+          +    let Some(PlayVerdict::Forced(ForcedFailure::Audio { codec } | ForcedFailure::AudioDiagnostic { codec, .. })) = &plan.verdict else {
+                   panic!("a learned DTS refusal must refuse under Force Direct Play before the Load, got {:?}", plan.verdict);
+               };
+               assert_eq!(codec, "DTS");
+          @@ -3314,7 +3314,7 @@
+                   "dca",
+                   plx_os::devcaps::AppLossy::Measured,
+               );
+          -    let Some(PlayVerdict::Forced(ForcedFailure::Audio { codec })) = &plan.verdict else {
+          +    let Some(PlayVerdict::Forced(ForcedFailure::Audio { codec } | ForcedFailure::AudioDiagnostic { codec, .. })) = &plan.verdict else {
+                   panic!("a 5.1 DTS track must not be decoded to stereo under Force Direct Play, got {:?}", plan.verdict);
+               };
+               assert_eq!(codec, "DTS", "the read-out names the codec");
+          @@ -3452,7 +3452,7 @@
+                   "truehd",
+                   AppLossy::Measured,
+               );
+          -    let Some(PlayVerdict::Forced(ForcedFailure::Audio { codec })) = &plan.verdict else {
+          +    let Some(PlayVerdict::Forced(ForcedFailure::Audio { codec } | ForcedFailure::AudioDiagnostic { codec, .. })) = &plan.verdict else {
+                   panic!("{:?}", plan.verdict);
+               };
+               assert_eq!(codec, "Dolby TrueHD");
+          @@ -3479,7 +3479,7 @@
+                   vec![cold_track(1, "dca", "eng", true, "")],
+                   plx_os::devcaps::AppLossy::Measured,
+               );
+          -    let Some(PlayVerdict::Forced(ForcedFailure::Audio { codec })) = &plan.verdict else {
+          +    let Some(PlayVerdict::Forced(ForcedFailure::Audio { codec } | ForcedFailure::AudioDiagnostic { codec, .. })) = &plan.verdict else {
+                   panic!("a learned DTS 5.1 refusal must still refuse under Force Direct Play, got {:?}", plan.verdict);
+               };
+               assert_eq!(codec, "DTS");
+          @@ -3692,6 +3692,36 @@
+                   "an original Standard direct-plays is the one the opt-in carries");
+               assert!(request_with(&wire, "/decision?").is_empty(),
+                   "the URI offer is made before any server decision: {wire:?}");
+          +}
+          +
+          +#[test]
+          +#[cfg(feature = "devtriggers")]
+          +fn uri_hbr_v2_resolve_keeps_selected_lossless_track_without_mde() {
+          +    use plx_plex::plex::session::UriEngine;
+          +    for (name, codec, profile, mode) in [
+          +        ("v2-truehd-forced", "truehd", "truehd + atmos", DirectPlayMode::Forced),
+          +        ("v2-truehd-auto", "truehd", "truehd + atmos", DirectPlayMode::Auto),
+          +        ("v2-dtsx-auto", "dca", "ma + dts:x", DirectPlayMode::Auto),
+          +    ] {
+          +        let mut selected = cold_track_ch(2, codec, "eng", false, "", 8);
+          +        selected.profile = profile.into();
+          +        selected.sampling_rate = 48_000;
+          +        let (plan, wire) = uri_engine_resolve(name, UriEngine::On, 1, MDE_DIRECTPLAY,
+          +            vec![cold_track(1, "ac3", "ger", true, ""), selected], "ac3", |env, _| {
+          +                let mut caps = (*env.caps).clone();
+          +                caps.dts_restored = true;
+          +                caps.uri_restore_switch = true;
+          +                caps.audio = "aac,ac3,eac3,dts".into();
+          +                caps.audio_channels.insert("dts".into(), 6);
+          +                env.caps = std::sync::Arc::new(caps);
+          +                env.direct_play_mode = mode;
+          +                env.audio_sid = 2;
+          +            });
+          +        assert!(plan.uri_original.is_some() && plan.uri_source_ready, "{name}: {:?}", plan.uri_decline);
+          +        assert_eq!(plan.source_selection.unwrap().audio_sid, 2);
+          +        assert_eq!(plan.acodec, codec);
+          +        assert!(request_with(&wire, "/decision?").is_empty(), "{wire:?}");
+          +    }
+           }
+           
+           /// The event-log line a tester reads when Experimental did not take a play, and the plan that carries
+          --- a/rust-modules/media/src/route/plan.rs
+          +++ b/rust-modules/media/src/route/plan.rs
+          @@ -1373,6 +1373,8 @@
+               /// name ([`plx_data::metadata::friendly_codec`], the codec only, no profile); empty when the
+               /// codec is unknown, which keeps the generic sentence.
+               Audio { codec: String },
+          +    /// Same policy refusal, with local native-route evidence for the HBR test build.
+          +    AudioDiagnostic { codec: String, detail: String },
+               Unauthorized,
+               /// The resolve reached the transcode path, which Force never takes.
+               OpenFailed,
+          @@ -1400,6 +1402,8 @@
+                           ForcedFailure::Video => Borrowed(msg::widgets_verdict_forced_video()),
+                           ForcedFailure::Audio { codec } if codec.is_empty() => Borrowed(msg::widgets_verdict_forced_audio()),
+                           ForcedFailure::Audio { codec } => Owned(msg::widgets_verdict_forced_audio_codec(codec)),
+          +                ForcedFailure::AudioDiagnostic { codec, detail } =>
+          +                    Owned(format!("{}\n{detail}", msg::widgets_verdict_forced_audio_codec(codec))),
+                           ForcedFailure::Unauthorized => Borrowed(msg::widgets_verdict_forced_unauthorized()),
+                           ForcedFailure::OpenFailed => Borrowed(msg::widgets_verdict_forced_open()),
+                           ForcedFailure::AudioNeedsConversion { codec } if codec.is_empty() => {
+          @@ -2399,8 +2403,8 @@
+                           // only the set's own decoder reaches it ([`uri_original_audio_plays`]).
+                           let audio_plays = source_audio.as_ref().is_some_and(|(position, codec, _)| {
+                               match usize::try_from(*position).ok().and_then(|i| tracks.get(i)) {
+          -                        Some(track) => uri_original_audio_plays(&env.caps, env.direct_play_mode,
+          -                            &track.codec, track.channels, track.sampling_rate),
+          +                        Some(track) => uri_original_audio_track_plays(&env.caps, env.direct_play_mode,
+          +                            &track.codec, track.channels, track.sampling_rate, track.has_dts_extension()),
+                                   // No track list: the Media-level codec stands in, as the direct-play decision
+                                   // reads it, and no codec at all is a file with no audio.
+                                   None => codec.is_empty() || uri_original_audio_plays(&env.caps,
+          @@ -2474,7 +2478,29 @@
+                               requires_client_subtitle,
+                               preview: env.preview,
+                           };
+          +                let hbr_source = matches!(plx_os::devcaps::audio_codec_id(&request.audio_codec).as_ref(), "truehd" | "dts");
+          +                if hbr_source {
+          +                    let track = source_audio.as_ref().and_then(|(position, _, _)|
+          +                        usize::try_from(*position).ok().and_then(|i| tracks.get(i)));
+          +                    crate::player::log(&format!(
+          +                        "hbr-v2: native candidate codec={} ch={} rate={} extension={} standard={:?} dv-base={} drops-dts={} multitrack={} mode={:?} {}",
+          +                        plx_os::devcaps::audio_codec_id(&request.audio_codec), request.audio_channels,
+          +                        track.map_or(0, |t| t.sampling_rate),
+          PATCH
+      - name: Prepare v2-delta.patch (2/4)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/truehd"
+          cat >> "$RUNNER_TEMP/truehd/v2-delta.patch" <<'PATCH'
+          +                        track.is_some_and(|t| t.has_dts_extension()), request.standard,
+          +                        request.dolby_vision_base_layer_only, request.pipeline_drops_dts,
+          +                        request.has_multiple_audio_tracks, env.direct_play_mode,
+          +                        uri_hbr_detail(&env.caps, env.uri_engine, None, &request.audio_codec)
+          +                    ));
+          +                }
+                           let verdict = port.qualify(off, request);
+          +                if hbr_source {
+          +                    let outcome = match &verdict {
+          +                        super::uri_preflight::Verdict::Known(_) => "qualified".to_owned(),
+          +                        super::uri_preflight::Verdict::Unknown(why) | super::uri_preflight::Verdict::Refused(why) =>
+          +                            format!("{why:?}"),
+          +                    };
+          +                    crate::player::log(&format!("hbr-v2: URI qualification={outcome}"));
+          +                }
+                           if let super::uri_preflight::Verdict::Unknown(why)
+                               | super::uri_preflight::Verdict::Refused(why) = &verdict {
+                               plan.uri_decline = Some(*why);
+          @@ -2973,6 +2999,16 @@
+                                       "playback_policy: Force Direct Play refused audio codec {refused_raw} ({codec})"
+                                   ));
+                               }
+          +                    let id = plx_os::devcaps::audio_codec_id(&refused_raw);
+          +                    let failure = if id == "truehd" || (id == "dts"
+          +                        && env.uri_engine == plx_plex::plex::session::UriEngine::On)
+          +                    {
+          +                        let detail = uri_hbr_detail(&env.caps, env.uri_engine, plan.uri_decline, &refused_raw);
+          +                        crate::player::log(&detail);
+          +                        ForcedFailure::AudioDiagnostic {
+          +                            codec: plx_data::metadata::friendly_codec(&refused_raw), detail,
+          +                        }
+          +                    } else { failure };
+                               plan.verdict = Some(PlayVerdict::Forced(failure));
+                               log_memory(false);
+                               return plan;
+          @@ -4026,10 +4062,8 @@
+           /// of a DTS title carries `src_acodec` = `dca`) would fail that table and refuse the whole
+           /// play at Load. Case is normalised to the table's lowercase on the way through.
+           pub(super) fn audio_declaration(codec: &str) -> String {
+          -    match codec.to_ascii_lowercase().as_str() {
+          -        "dts" | "dca" | "dca-ma" | "dca_ma" | "dts_ma" | "dtshd" => "dts".to_string(),
+          -        other => other.to_string(),
+          -    }
+          +    if plx_os::devcaps::audio_codec_id(codec) == "dts" { "dts".to_string() }
+          +    else { codec.to_ascii_lowercase() }
+           }
+           
+           /// The direct-play plan: the pipeline decodes the SOURCE codecs natively, so the Load payload uses
+          @@ -4438,21 +4472,46 @@
+               caps: &plx_os::devcaps::Caps, mode: DirectPlayMode, codec: &str, channels: i64,
+               sample_rate: i64,
+           ) -> bool {
+          -    // Restored TrueHD is a native URI capability, not a Feed packet format.
+          -    // First experiment: only Experimental + Forced Direct Play may use it.
+          -    if mode == DirectPlayMode::Forced
+          -        && plx_os::devcaps::audio_codec_id(codec) == "truehd"
+          -        && caps.dts_restored
+          -        && !caps.app_lossy_in_force.contains("truehd")
+          -        && (1..=8).contains(&channels)
+          -        && caps.audio_channels.get("truehd").is_some_and(|&limit| channels <= i64::from(limit))
+          -        && caps.native_ceiling.get("truehd").is_none_or(|&limit| channels <= i64::from(limit))
+          -        && matches!(sample_rate, 0 | 44_100 | 48_000 | 88_200 | 96_000 | 176_400 | 192_000)
+          -    {
+          -        return true;
+          +    uri_original_audio_track_plays(caps, mode, codec, channels, sample_rate, false)
+          +}
+          +
+          +/// The URI pipeline reads the original container itself. It is not the Feed decoder and
+          +/// does not use Plyn's separate webOS-6 KADP/earc_route mechanism.
+          +fn uri_original_audio_track_plays(
+          +    caps: &plx_os::devcaps::Caps, mode: DirectPlayMode, codec: &str, channels: i64,
+          +    sample_rate: i64, dts_extension: bool,
+          +) -> bool {
+          +    let id = plx_os::devcaps::audio_codec_id(codec);
+          +    let known_layout = (1..=8).contains(&channels);
+          +    let not_refused = !caps.app_lossy_in_force.contains(id.as_ref())
+          +        && caps.native_ceiling.get(id.as_ref()).is_none_or(|&n| channels <= i64::from(n));
+          +    if id == "truehd" {
+          +        // Prefer the actual table. Only the two-part DTS Enabler signature may stand in
+          +        // for an absent TrueHD row (a visible stale table); never override an explicit bound.
+          +        let row_ok = caps.audio_channels.get("truehd").map_or(caps.uri_restore_switch,
+          +            |&limit| channels <= i64::from(limit));
+          +        return mode != DirectPlayMode::Disabled && caps.dts_restored && known_layout
+          +            && not_refused && row_ok
+          +            && matches!(sample_rate, 0 | 44_100 | 48_000 | 88_200 | 96_000 | 176_400 | 192_000);
+          +    }
+          +    if id == "dts" && dts_extension && caps.uri_restore_switch && caps.dts_restored {
+          +        // Restore Plus reports DTS and DTSH as 6ch although its native stream path can
+          +        // carry HD extensions. Only the explicitly identified HD track may use this route.
+          +        return mode != DirectPlayMode::Disabled && caps.audio_has("dts")
+          +            && caps.audio_channels.get("dts").is_some_and(|&n| n >= 6)
+          +            && known_layout && not_refused && matches!(sample_rate, 0 | 48_000 | 96_000 | 192_000);
+               }
+               audio_natively_plays_with(caps, mode, codec, channels, sample_rate)
+                   && (mode == DirectPlayMode::Forced || caps.audio_layout_supports(codec, channels))
+          +}
+          +
+          +/// A compact, local-only diagnostic, suitable for a photograph of the failure screen.
+          +fn uri_hbr_detail(caps: &plx_os::devcaps::Caps, engine: plx_plex::plex::session::UriEngine,
+          +    decline: Option<super::uri_preflight::UriDecline>, codec: &str) -> String {
+          +    let id = plx_os::devcaps::audio_codec_id(codec);
+          +    format!("HBR V2: URI={engine:?}/{decline:?}; restore={} switch={} row={:?} ceiling={:?} decode={}",
+          +        caps.dts_restored, caps.uri_restore_switch, caps.audio_channels.get(id.as_ref()),
+          +        caps.native_ceiling.get(id.as_ref()), caps.app_lossy_in_force.contains(id.as_ref()))
+           }
+           
+           #[cfg(test)]
+          --- a/rust-modules/media/src/route/plan_dolby_vision_tests.rs
+          +++ b/rust-modules/media/src/route/plan_dolby_vision_tests.rs
+          @@ -28,6 +28,7 @@
+                   dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
+                   dv_matroska: false,
+                   dts_restored: false,
+          +        uri_restore_switch: false,
+                   receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+               };
+               for bl_compat in [1, 2, 4] {
+          @@ -76,6 +77,7 @@
+                   dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
+                   dv_matroska: false,
+                   dts_restored: false,
+          +        uri_restore_switch: false,
+                   receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+               };
+               for capability in [
+          @@ -201,6 +203,7 @@
+                   dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
+                   dv_matroska: false,
+                   dts_restored: false,
+          +        uri_restore_switch: false,
+                   receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+               };
+               // the live P5 item's own shape: 3840x1602 hevc, well inside the bound
+          @@ -252,6 +255,7 @@
+                   dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
+                   dv_matroska: false,
+                   dts_restored: false,
+          +        uri_restore_switch: false,
+                   receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+               };
+               let dv = p5().presentation(DECLARED, plx_os::devcaps::dv::DvCapability::Supported, true);
+          @@ -310,6 +314,7 @@
+                   dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
+                   dv_matroska: false,
+                   dts_restored: false,
+          +        uri_restore_switch: false,
+                   receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+               };
+               for signal in [SILENT, DECLARED] {
+          @@ -388,6 +393,7 @@
+                   dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
+                   dv_matroska: false,
+                   dts_restored: false,
+          +        uri_restore_switch: false,
+                   receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+               };
+               for signal in [SILENT, DECLARED] {
+          @@ -547,6 +553,7 @@
+                   dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
+                   dv_matroska: false,
+                   dts_restored: false,
+          +        uri_restore_switch: false,
+                   receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+               };
+               for capability in [
+          @@ -709,6 +716,7 @@
+                   dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
+                   dv_matroska: false,
+                   dts_restored: false,
+          +        uri_restore_switch: false,
+                   receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+               };
+               // the codec agrees; the frame size must still refuse — on either codec
+          @@ -767,6 +775,7 @@
+                   dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
+                   dv_matroska: false,
+                   dts_restored: false,
+          +        uri_restore_switch: false,
+                   receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+               };
+               assert!(video_direct_plays(
+          --- a/rust-modules/media/src/route/plan_track_selection_tests.rs
+          +++ b/rust-modules/media/src/route/plan_track_selection_tests.rs
+          @@ -1017,7 +1017,7 @@
+               assert!(!audio_direct_plays_with(&assumed, DirectPlayMode::Forced, "truehd", 8, 0));
+           }
+           
+          -/// Restored TrueHD may reach URI under Forced, never the Standard Feed gate.
+          +/// Restored TrueHD may reach opt-in URI, never the Standard Feed gate.
+           #[test]
+           fn uri_restored_truehd_admission_is_scoped() {
+               let stock = dts_row_caps();
+          @@ -1027,7 +1027,7 @@
+           
+               assert!(uri_original_audio_plays(&restored, DirectPlayMode::Forced, "truehd", 8, 48_000));
+               assert!(uri_original_audio_plays(&restored, DirectPlayMode::Forced, "TRUEHD", 8, 96_000));
+          -    assert!(!uri_original_audio_plays(&restored, DirectPlayMode::Auto, "truehd", 8, 48_000));
+          +    assert!(uri_original_audio_plays(&restored, DirectPlayMode::Auto, "truehd", 8, 48_000));
+               assert!(!audio_direct_plays_with(&restored, DirectPlayMode::Forced, "truehd", 8, 48_000));
+               assert!(!audio_direct_plays_with(&restored, DirectPlayMode::Auto, "truehd", 8, 48_000));
+               assert!(!uri_original_audio_plays(&stock, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          @@ -1057,6 +1057,35 @@
+                   assert_eq!(uri_original_audio_plays(&restored, mode, "eac3", 6, 48_000),
+                       uri_original_audio_plays(&stock, mode, "eac3", 6, 48_000));
+               }
+          +}
+          +
+          +#[test]
+          +fn uri_hbr_v2_uses_switch_evidence_without_relaxing_feed_or_learned_limits() {
+          +    let stock = dts_row_caps();
+          +    let mut restored = stock.clone();
+          +    restored.dts_restored = true;
+          +    assert!(!uri_original_audio_plays(&restored, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    restored.uri_restore_switch = true;
+          +    for mode in [DirectPlayMode::Auto, DirectPlayMode::Forced] {
+          +        assert!(uri_original_audio_plays(&restored, mode, "truehd", 8, 48_000));
+          +        assert!(!audio_direct_plays_with(&restored, mode, "truehd", 8, 48_000));
+          +        assert!(uri_original_audio_track_plays(&restored, mode, "dca-ma", 8, 48_000, true));
+          +        assert!(uri_original_audio_track_plays(&restored, mode, "dts:x", 8, 96_000, true));
+          +        assert!(!uri_original_audio_track_plays(&restored, mode, "dts:x", 9, 48_000, true));
+          +    }
+          +    assert!(!uri_original_audio_track_plays(&restored, DirectPlayMode::Auto, "dca", 8, 48_000, false));
+          +    assert!(!uri_original_audio_plays(&restored, DirectPlayMode::Disabled, "truehd", 8, 48_000));
+          +    assert!(!uri_original_audio_track_plays(&stock, DirectPlayMode::Auto, "dca-ma", 8, 48_000, true));
+          +    restored.audio_channels.insert("truehd".into(), 6);
+          +    assert!(!uri_original_audio_plays(&restored, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    restored.audio_channels.remove("truehd");
+          +    let refused = restored.without(&plx_os::devcaps::Facet::Audio { codec: "truehd".into(), channels: 8 });
+          +    assert!(!uri_original_audio_plays(&refused, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          PATCH
+      - name: Prepare v2-delta.patch (3/4)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/truehd"
+          cat >> "$RUNNER_TEMP/truehd/v2-delta.patch" <<'PATCH'
+          +    restored.native_ceiling.insert("dts".into(), 2);
+          +    assert!(!uri_original_audio_track_plays(&restored, DirectPlayMode::Auto, "dts:x", 8, 48_000, true));
+          +    let detail = uri_hbr_detail(&restored, plx_plex::plex::session::UriEngine::On,
+          +        Some(crate::route::uri_preflight::UriDecline::StandardAudio), "truehd");
+          +    assert!(detail.contains("StandardAudio") && detail.contains("switch=true"));
+           }
+           
+           /// #1537: an encoder session's guess follows the SESSION profile, which bounds DTS by the layout:
+          --- a/rust-modules/os/src/devcaps.rs
+          +++ b/rust-modules/os/src/devcaps.rs
+          @@ -436,6 +436,13 @@
+           /// never raising what the table said. Returns what was applied as `codec<=N` / `codec=none`, or
+           /// nothing when the set does not announce the codec.
+           fn limit_codec(caps: &mut Caps, codec: &str, max: u32) -> Option<String> {
+          +    if codec == "truehd" && !caps.audio_has(codec)
+          +        && (caps.audio_channels.contains_key(codec) || caps.uri_restore_switch)
+          +    {
+          +        let ceiling = caps.native_ceiling.get(codec).copied().map_or(max, |old| old.min(max));
+          +        caps.native_ceiling.insert(codec.to_owned(), ceiling);
+          +        return Some(format!("{codec}<={ceiling} (URI)"));
+          +    }
+               if !caps.audio_has(codec) {
+                   return None;
+               }
+          @@ -554,10 +561,38 @@
+           /// `adecswitch`, or `avdec_truehd`) above zero. Kept separate from [`apply_gst_decoders`] because that
+           /// step only removes disabled rows from the table.
+           pub fn gst_conf_dts_restored(conf: &str) -> bool {
+          +    if gst_conf_section_rank(conf, "rank", "adecswitch").is_some_and(|r| r > 0) {
+          +        return true;
+          +    }
+               let ranks = parse_gst_ranks(conf);
+               ["avdec_dca", "adecswitch", "avdec_truehd"]
+                   .iter()
+                   .any(|e| ranks.get(*e).is_some_and(|r| *r > 0))
+          +}
+          +
+          +/// Read one named section; a software-decoder rank must not override a factory rank.
+          +fn gst_conf_section_rank(conf: &str, section: &str, element: &str) -> Option<i64> {
+          +    let mut in_section = false;
+          +    let mut rank = None;
+          +    for line in conf.lines().map(str::trim) {
+          +        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+          +            in_section = name.trim() == section;
+          +        } else if in_section {
+          +            if let Some((key, value)) = line.split_once('=') {
+          +                if key.trim() == element {
+          +                    rank = value.trim().parse().ok();
+          +                }
+          +            }
+          +        }
+          +    }
+          +    rank
+          +}
+          +
+          +/// DTS Restore Plus 2.123.3's known native switch signature. The positive factory rank
+          +/// and TrueHD SW decoder are separate evidence; avdec_truehd alone is NOT enough.
+          +fn gst_conf_uri_restore_switch(conf: &str) -> bool {
+          +    gst_conf_section_rank(conf, "rank", "adecswitch").is_some_and(|r| r > 0)
+          +        && gst_conf_section_rank(conf, "sw_decoder", "avdec_truehd").is_some_and(|r| r > 0)
+           }
+           
+           /// Drop `codec` from `caps.audio` and remove its channel ceiling (including the row Force Direct
+          @@ -863,6 +898,9 @@
+               /// Keeps URI Original DTS playback enabled on patched sets even when `tv.model.edidType` was
+               /// not overridden in `factorydb.json` (#1567, #1064).
+               pub dts_restored: bool,
+          +    /// DTS Restore Plus's native switch signature, observed in the readable device config.
+          +    /// URI-only evidence, never a Feed codec or an eARC receiver lock.
+          +    pub uri_restore_switch: bool,
+               /// Dedicated receiver passthrough admission for this attempt (never mutates `audio` or
+               /// `audio_channels`). Consulted only in Feed's Auto direct-play predicate and MDE's
+               /// direct-play-only profile (`profile_for`).
+          @@ -894,6 +932,7 @@
+                       dv_first_picture: DvFirstPicture::AnyIrap,
+                       dv_matroska: false,
+                       dts_restored: false,
+          +            uri_restore_switch: false,
+                       receiver: ReceiverAdmission::NONE,
+                   }
+               }
+          @@ -1365,7 +1404,8 @@
+                   return Cow::Owned(audio_codec_id(&codec.to_ascii_lowercase()).into_owned());
+               }
+               match codec {
+          -        "dca" | "dtshd" | "dtsma" => Cow::Borrowed("dts"),
+          +        "dca" | "dtshd" | "dtsma" | "dca-ma" | "dca_ma" | "dts_ma"
+          +        | "dts-ma" | "dts-hd" | "dts:x" | "dtsx" => Cow::Borrowed("dts"),
+                   "ec-3" => Cow::Borrowed("eac3"),
+                   // Every LPCM flavour the bundled FFmpeg decodes is one codec to the planner: PMS names the
+                   // media's `pcm` and the stream's `pcm_s16le`, `pcm_s24le`, … The flavour is the demuxer's
+          @@ -1569,6 +1609,7 @@
+                   dv_first_picture: DvFirstPicture::AnyIrap,
+                   dv_matroska: false,
+                   dts_restored,
+          +        uri_restore_switch: false,
+                   receiver: ReceiverAdmission::NONE,
+               })
+           }
+          @@ -1757,7 +1798,14 @@
+                           // Before the exclusions: a codec the conf lists as switched off is not a candidate to limit.
+                           let (gst_dropped, gst_unlisted) = match (files.read)(GST_CONF) {
+                               Ok(conf) => {
+          +                        c.uri_restore_switch = gst_conf_uri_restore_switch(&conf);
+                                   c.dts_restored |= gst_conf_dts_restored(&conf);
+          +                        plx_base::eventlog::log(&format!(
+          +                            "hbr-v2: gst rank switch={:?} sw switch={:?} truehd={:?}",
+          +                            gst_conf_section_rank(&conf, "rank", "adecswitch"),
+          +                            gst_conf_section_rank(&conf, "sw_decoder", "adecswitch"),
+          +                            gst_conf_section_rank(&conf, "sw_decoder", "avdec_truehd")
+          +                        ));
+                                   apply_gst_decoders(&mut c, &conf)
+                               }
+                               Err(_) => (Vec::new(), Vec::new()),
+          @@ -1784,6 +1832,11 @@
+                               c.hevc_row.1,
+                               c.hevc_row.2,
+                               c.vp9_bit_depth
+          +                ));
+          +                plx_base::eventlog::log(&format!(
+          +                    "hbr-v2: restore={} switch={} truehd-row={:?} dts-row={:?} dtsh-row={:?}",
+          +                    c.dts_restored, c.uri_restore_switch, c.audio_channels.get("truehd"),
+          +                    c.audio_channels.get("dts"), c.audio_channels.get("dtsh")
+                           ));
+                           c
+                       }
+          @@ -3578,6 +3631,29 @@
+                   let (restored_caps, measured) = read_caps(&files);
+                   assert!(measured);
+                   assert!(restored_caps.dts_restored);
+          +    }
+          +
+          +    #[test]
+          +    fn uri_hbr_v2_restore_switch_is_section_aware() {
+          +        let switch = "[rank]\nadecswitch=320\n[sw_decoder]\nadecswitch=0\navdec_truehd=310\n";
+          +        assert!(gst_conf_uri_restore_switch(switch));
+          +        assert!(!gst_conf_uri_restore_switch("[sw_decoder]\navdec_truehd=310\n"));
+          +        assert!(!gst_conf_uri_restore_switch("[rank]\nadecswitch=0\n[sw_decoder]\navdec_truehd=310\n"));
+          +        assert!(gst_conf_dts_restored("[rank]\nadecswitch=320\n[sw_decoder]\nadecswitch=0\n"));
+          +        let files = Files {
+          +            read: |path| match path {
+          +                CAPS_TABLE => Ok(REAL.to_owned()),
+          +                GST_CONF => Ok("[rank]\nadecswitch=320\n[sw_decoder]\nadecswitch=0\navdec_truehd=310\n".to_owned()),
+          +                _ => Err(std::io::ErrorKind::NotFound.into()),
+          +            },
+          +            exists: |_| false,
+          +        };
+          +        let (caps, measured) = read_caps(&files);
+          +        assert!(measured && caps.dts_restored && caps.uri_restore_switch);
+          +        assert!(!caps.audio_has("truehd") && !caps.forced_feeds_audio("truehd"));
+          +        for alias in ["dca-ma", "DCA_MA", "dts:x", "DTS-HD", "dtsx"] {
+          +            assert_eq!(audio_codec_id(alias), "dts");
+          +        }
+               }
+           
+               /// The LG B4 OLED (`k24`, Realtek, webOS 9.2.4-48 `ombre-okapi`, software 23.23.30,
+          --- a/rust-modules/platform-tizen/src/identity.rs
+          +++ b/rust-modules/platform-tizen/src/identity.rs
+          @@ -151,6 +151,7 @@
+                           dv_first_picture: DvFirstPicture::AnyIrap,
+                           dv_matroska: false,
+                           dts_restored: false,
+          +                uri_restore_switch: false,
+                           receiver: ReceiverAdmission::NONE,
+                       }
+                   })
+          --- a/rust-modules/play-uri/src/backend.rs
+          +++ b/rust-modules/play-uri/src/backend.rs
+          @@ -1181,6 +1181,13 @@
+                           ));
+                       }
+                       let matched = i64::try_from(only).map_err(|_| "native audio index overflow".to_owned())?;
+          +            if matches!(canonical_audio_codec(codec).as_str(), "truehd" | "dts") {
+          +                plx_base::eventlog::log(&format!(
+          +                    "hbr-v2: URI native-index={matched} sourceInfo-codec={:?} channels={:?} rate={:?}",
+          +                    native[only].codec.as_deref().map(canonical_audio_codec),
+          +                    native[only].channels, native[only].sample_rate
+          +                ));
+          +            }
+                       if matched != ordinal {
+                           plx_base::eventlog::log(&format!(
+                               "uri: audio stream {stream_id} matched native index {matched} (ordinal={ordinal})"
+          @@ -3641,6 +3648,9 @@
+                   assert_eq!(canonical_audio_codec("dtshd"), "dts");
+                   assert_eq!(canonical_audio_codec("dts-ma"), "dts");
+                   assert_eq!(canonical_audio_codec("dts:x"), "dts");
+          +        assert_eq!(canonical_audio_codec("dca-ma"), "dts");
+          +        assert_eq!(canonical_audio_codec("dca_ma"), "dts");
+          +        assert_eq!(canonical_audio_codec("dtsx"), "dts");
+                   assert_eq!(canonical_audio_codec("ec-3"), "eac3");
+                   assert_eq!(canonical_audio_codec("e-ac3"), "eac3");
+                   assert_eq!(canonical_audio_codec("e-ac-3"), "eac3");
+          @@ -3668,6 +3678,9 @@
+                   assert_eq!(choose_audio_index(3, 0, "fra", "dca", 8, &tracks), Ok(3));
+                   // Sole candidate tolerance: PMS says 8ch TrueHD, firmware reports 6ch bed on true-hd -> still matches!
+                   assert_eq!(choose_audio_index(4, 0, "ger", "truehd", 8, &tracks), Ok(4));
+          +        assert_eq!(choose_audio_index(4, 0, "fra", "dca-ma", 8, &tracks), Ok(3));
+          +        assert_eq!(choose_audio_index(4, 0, "fra", "dts:x", 8, &tracks), Ok(3));
+          +        assert!(choose_audio_index(4, 0, "eng", "truehd", 8, &tracks).is_err());
+                   assert_eq!(choose_audio_index(5, 0, "ita", "pcm_s24le", 2, &tracks), Ok(5));
+           
+                   // Untagged PMS stream ("und") falls back to codec + channels.
+          --- a/rust-modules/plex/src/plex/transcoder.rs
+          +++ b/rust-modules/plex/src/plex/transcoder.rs
+          @@ -1424,6 +1424,7 @@
+                       dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
+                       dv_matroska: false,
+                       dts_restored: false,
+          +            uri_restore_switch: false,
+                       receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+                       },
+                       s.contract.delivery,
+          @@ -1925,6 +1926,7 @@
+                       dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
+                       dv_matroska: false,
+                       dts_restored: false,
+          +            uri_restore_switch: false,
+                       receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+                   };
+                   let p = super::profile_for(&caps);
+          @@ -1964,6 +1966,7 @@
+                           dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
+                           dv_matroska: false,
+                           dts_restored: false,
+          +                uri_restore_switch: false,
+                           receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+                       },
+                   ] {
+          @@ -2000,6 +2003,7 @@
+                       dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
+                       dv_matroska: false,
+                       dts_restored: false,
+          +            uri_restore_switch: false,
+                       receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+                   };
+                   let p = super::profile_for(&caps);
+          --- a/rust-modules/src/app/diagnostics.rs
+          +++ b/rust-modules/src/app/diagnostics.rs
+          @@ -962,9 +962,14 @@
+               // Issue #266: the server's own verdict on the Plex Pass DSP ask, distinct from `transform`
+               // (which only says remux vs re-encode) — absent entirely while the enhancement is Off, so an
+               // ordinary playback's route line is unchanged.
+          +    let backend = match d.backend {
+          +        Some(plx_media::player::attempt_view::Backend::Uri) => "URI",
+          PATCH
+      - name: Prepare v2-delta.patch (4/4)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/truehd"
+          cat >> "$RUNNER_TEMP/truehd/v2-delta.patch" <<'PATCH'
+          +        Some(plx_media::player::attempt_view::Backend::Feed) => "Feed",
+          +        None => "?",
+          +    };
+               match plx_media::route::cur_enhancement_label(ps) {
+          -        Some(word) => format!("{transport} · {transform} · enh={word}"),
+          -        None => format!("{transport} · {transform}"),
+          +        Some(word) => format!("{transport} · {transform} · {backend} · V2 · enh={word}"),
+          +        None => format!("{transport} · {transform} · {backend} · V2"),
+               }
+           }
+           
+          @@ -2063,6 +2068,7 @@
+                   let unknown = plx_os::i18n::msg::browse_diagnostics_unknown();
+                   let left = pipeline_rows(&ps, &d, (0, 0, 0), 0, None);
+                   assert_eq!(left.len(), LEFT_ROWS);
+          +        assert!(left[1].val.as_deref().unwrap_or("").contains("URI · V2"));
+                   assert!(left[2].val.as_deref().unwrap_or("").contains(unknown), "video's native declaration is unknown");
+                   for row in &left[4..] {
+                       assert_eq!(row.val.as_deref(), Some(unknown), "{} must not show feed data", row.key);
+          PATCH
+      - name: Apply exact V1 and baseline test
+        shell: bash
+        run: |
+          set -euo pipefail
+          git apply --check "$RUNNER_TEMP/truehd/v1.patch"
+          git apply "$RUNNER_TEMP/truehd/v1.patch"
+          git apply --check "$RUNNER_TEMP/truehd/baseline-test.patch"
+          git apply "$RUNNER_TEMP/truehd/baseline-test.patch"
+      - uses: ./.github/actions/host-rust
+        with:
+          sdl: "true"
+      - name: Reproduce V1 URI Auto admission regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          if make test-crate C=plx_media T=uri_restored_truehd_admission_is_scoped 2>&1 | tee "$RUNNER_TEMP/baseline.log"; then
+            echo "::error::V1 unexpectedly passed the V2 admission test."
+            exit 1
+          fi
+          grep -E 'test .*uri_restored_truehd_admission_is_scoped .*FAILED' "$RUNNER_TEMP/baseline.log"
+          grep -E 'test result: FAILED.*1 failed' "$RUNNER_TEMP/baseline.log"
+      - name: Apply V2 and verify regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          git apply --reverse "$RUNNER_TEMP/truehd/baseline-test.patch"
+          git apply --check "$RUNNER_TEMP/truehd/v2-delta.patch"
+          git apply "$RUNNER_TEMP/truehd/v2-delta.patch"
+          git diff --check
+          git diff -- > "$RUNNER_TEMP/truehd/before-tests.patch"
+          make test-crate C=plx_os T=uri_hbr_v2
+          make test-crate C=plx_os T=dts_restored_detects_patch_markers
+          make test-crate C=plx_data T=dts_extension_matches_exact_hd_profile_tokens_only
+          make test-crate C=plx_media T=uri_restored_truehd_admission_is_scoped
+          make test-crate C=plx_media T=uri_hbr_v2
+          make test-crate C=plx_play_uri T=resolve_audio_handles_codec_aliases_channels_disambiguation_and_sole_tolerance
+          make test-crate C=plx_media T=forced_audio_refusal_names_the_codec
+          make test-crate C=plx_media T=auto_and_forced_agree_on_the_dca_spelling
+          make test-crate C=plx_media T=experimental_leaves_dts_on_standard_when_edid_disables_dts_unless_restored
+          make test-crate C=app T=uri_attempt_does_not_inherit_feed_diagnostics
+          python3 ci/flavor.py --selftest
+          make check-nodef
+          git diff --check
+          git diff -- > "$RUNNER_TEMP/truehd/verified.patch"
+          cmp "$RUNNER_TEMP/truehd/before-tests.patch" "$RUNNER_TEMP/truehd/verified.patch"
+          test -s "$RUNNER_TEMP/truehd/verified.patch"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-truehd-v2-source
+          path: ${{ runner.temp }}/truehd/verified.patch
+          if-no-files-found: error
+  build:
+    name: Build separate webOS IPK
+    needs: regression
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: plyn-tv/plyn
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verified-truehd-v2-source
+          path: ${{ runner.temp }}/truehd
+      - name: Apply precisely the tested source patch
+        run: |
+          git apply --check "$RUNNER_TEMP/truehd/verified.patch"
+          git apply "$RUNNER_TEMP/truehd/verified.patch"
+          git diff --check
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/deps-cache
+      - id: ndk
+        uses: ./.github/actions/webos-ndk
+      - name: Build isolated app without debug remote triggers
+        shell: bash
+        env:
+          WEBOS_SDK: ${{ steps.ndk.outputs.sdk-dir }}
+          PLX_SENTRY_DSN: ""
+          PLX_POSTHOG_KEY: ""
+          PLX_SENTRY_DSN_DEV: ""
+          PLX_POSTHOG_KEY_DEV: ""
+        run: |
+          set -euo pipefail
+          make -j2 ipk FLAVOR=debug RELEASE=1 PLAYBACK_BACKENDS=both WEBOS_SDK="$WEBOS_SDK"
+          ./ci/check-elf.sh
+          REQUIRE_PACKAGE=1 python3 ci/check-package.py
+      - name: Verify app identity and record checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          import json, pathlib
+          files = list(pathlib.Path("ipkroot/data/usr/palm/applications").glob("*/appinfo.json"))
+          assert len(files) == 1, files
+          manifest = json.loads(files[0].read_text())
+          assert manifest["id"] == "com.beb.plxnative.debug", manifest["id"]
+          assert "HBR Test V2" in manifest["title"], manifest["title"]
+          print("Separate application:", manifest["id"], manifest["title"])
+          PYCODE
+          mkdir -p "$RUNNER_TEMP/delivery"
+          shopt -s nullglob
+          files=(pkg/com.beb.plxnative.debug_*_arm.ipk)
+          test "${#files[@]}" -eq 1
+          cp "${files[0]}" "$RUNNER_TEMP/delivery/com.beb.plxnative.debug_0.11.0_arm.ipk"
+          cp "$RUNNER_TEMP/truehd/verified.patch" "$RUNNER_TEMP/delivery/"
+          cd "$RUNNER_TEMP/delivery"
+          sha256sum *.ipk > SHA256SUMS.txt
+          printf '%s\n' "$SOURCE_REF" > SOURCE-COMMIT.txt
+          printf '%s\n' "HBR Test V2 (debug identity; URI restore integration)" > TEST-BUILD.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: plyn-truehd-test-v2-ipk
+          path: ${{ runner.temp }}/delivery/
+          if-no-files-found: error
