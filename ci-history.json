@@ -1,6 +1,7 @@
-{"updated":"2026-12-28T22:31:47Z",
+{"updated":"2026-12-28T23:33:25Z",
 "ci":[
-{"id":52397976392,"at":"2026-12-28T22:20:44Z","sha":"d4c323974","title":"Create plyn-truehd-test.yml","pr":null,"conclusion":"success","attempt":1,"jobs":{"which gates apply":6,"armv7 cross-build and artifact assertions":415,"host python/shell/C gates":329,"host lint + type-checks":246,"host unit tests (hostsim)":281,"host harness tests":201,"host unit tests (default features)":362,"host checks (NOT a device gate)":3,"cross-build (armv7) + artifact assertions":3}}
+{"id":52397976392,"at":"2026-12-28T22:20:44Z","sha":"d4c323974","title":"Create plyn-truehd-test.yml","pr":null,"conclusion":"success","attempt":1,"jobs":{"which gates apply":6,"armv7 cross-build and artifact assertions":415,"host python/shell/C gates":329,"host lint + type-checks":246,"host unit tests (hostsim)":281,"host harness tests":201,"host unit tests (default features)":362,"host checks (NOT a device gate)":3,"cross-build (armv7) + artifact assertions":3}},
+{"id":52408101151,"at":"2026-12-28T23:25:42Z","sha":"eb0fa46e4","title":"Create plyn-truehd-test-v2.yml","pr":null,"conclusion":"success","attempt":1,"jobs":{"which gates apply":7,"armv7 cross-build and artifact assertions":421,"host unit tests (hostsim)":302,"host unit tests (default features)":351,"host python/shell/C gates":373,"host harness tests":214,"host lint + type-checks":216,"host checks (NOT a device gate)":3,"cross-build (armv7) + artifact assertions":3}}
 ],
 "sim":[],
 "nightly":[],
