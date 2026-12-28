@@ -1,0 +1,195 @@
+name: Plyn TrueHD URI test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  SOURCE_REF: 7c099f1449c9b7e1d5eba706459d8cb33ccaa1c3
+  CARGO_TERM_COLOR: never
+jobs:
+  regression:
+    name: Verify the TrueHD change
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: plyn-tv/plyn
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - name: Prepare regression test and fix
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/truehd"
+          cat > "$RUNNER_TEMP/truehd/test.patch" <<'PATCH'
+          --- a/rust-modules/media/src/route/plan_track_selection_tests.rs
+          +++ b/rust-modules/media/src/route/plan_track_selection_tests.rs
+          @@ -1017,6 +1017,48 @@
+               assert!(!audio_direct_plays_with(&assumed, DirectPlayMode::Forced, "truehd", 8, 0));
+           }
+           
+          +/// Restored TrueHD may reach URI under Forced, never the Standard Feed gate.
+          +#[test]
+          +fn uri_restored_truehd_admission_is_scoped() {
+          +    let stock = dts_row_caps();
+          +    let mut restored = stock.clone();
+          +    restored.dts_restored = true;
+          +    restored.audio_channels.insert("truehd".into(), 8);
+          +
+          +    assert!(uri_original_audio_plays(&restored, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    assert!(uri_original_audio_plays(&restored, DirectPlayMode::Forced, "TRUEHD", 8, 96_000));
+          +    assert!(!uri_original_audio_plays(&restored, DirectPlayMode::Auto, "truehd", 8, 48_000));
+          +    assert!(!audio_direct_plays_with(&restored, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    assert!(!audio_direct_plays_with(&restored, DirectPlayMode::Auto, "truehd", 8, 48_000));
+          +    assert!(!uri_original_audio_plays(&stock, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    assert!(!uri_original_audio_plays(&restored, DirectPlayMode::Forced, "truehd", 0, 48_000));
+          +    assert!(!uri_original_audio_plays(&restored, DirectPlayMode::Forced, "truehd", 9, 48_000));
+          +    assert!(!uri_original_audio_plays(&restored, DirectPlayMode::Forced, "truehd", 8, 32_000));
+          +
+          +    let mut marker_only = stock.clone();
+          +    marker_only.dts_restored = true;
+          +    assert!(!uri_original_audio_plays(&marker_only, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    let mut row_only = restored.clone();
+          +    row_only.dts_restored = false;
+          +    assert!(!uri_original_audio_plays(&row_only, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    let mut limited = restored.clone();
+          +    limited.audio_channels.insert("truehd".into(), 6);
+          +    assert!(!uri_original_audio_plays(&limited, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    limited.audio_channels.insert("truehd".into(), 8);
+          +    limited.native_ceiling.insert("truehd".into(), 0);
+          +    assert!(!uri_original_audio_plays(&limited, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +    let mut decode = restored.clone();
+          +    decode.app_lossy_in_force.insert("truehd".into());
+          +    assert!(!uri_original_audio_plays(&decode, DirectPlayMode::Forced, "truehd", 8, 48_000));
+          +
+          +    for mode in [DirectPlayMode::Auto, DirectPlayMode::Forced] {
+          +        assert_eq!(uri_original_audio_plays(&restored, mode, "dca", 8, 48_000),
+          +            uri_original_audio_plays(&stock, mode, "dca", 8, 48_000));
+          +        assert_eq!(uri_original_audio_plays(&restored, mode, "eac3", 6, 48_000),
+          +            uri_original_audio_plays(&stock, mode, "eac3", 6, 48_000));
+          +    }
+          +}
+          +
+           /// #1537: an encoder session's guess follows the SESSION profile, which bounds DTS by the layout:
+           /// a 7.1 DTS-HD MA the direct-play pick takes on a `DTS/6` row is converted to `ac3` by a remux, so a
+           /// remux whose `/decision` names no codecs must not describe `dca`.
+          PATCH
+          cat > "$RUNNER_TEMP/truehd/fix.patch" <<'PATCH'
+          --- a/rust-modules/media/src/route/plan.rs
+          +++ b/rust-modules/media/src/route/plan.rs
+          @@ -4438,6 +4438,19 @@
+               caps: &plx_os::devcaps::Caps, mode: DirectPlayMode, codec: &str, channels: i64,
+               sample_rate: i64,
+           ) -> bool {
+          +    // Restored TrueHD is a native URI capability, not a Feed packet format.
+          +    // First experiment: only Experimental + Forced Direct Play may use it.
+          +    if mode == DirectPlayMode::Forced
+          +        && plx_os::devcaps::audio_codec_id(codec) == "truehd"
+          +        && caps.dts_restored
+          +        && !caps.app_lossy_in_force.contains("truehd")
+          +        && (1..=8).contains(&channels)
+          +        && caps.audio_channels.get("truehd").is_some_and(|&limit| channels <= i64::from(limit))
+          +        && caps.native_ceiling.get("truehd").is_none_or(|&limit| channels <= i64::from(limit))
+          +        && matches!(sample_rate, 0 | 44_100 | 48_000 | 88_200 | 96_000 | 176_400 | 192_000)
+          +    {
+          +        return true;
+          +    }
+               audio_natively_plays_with(caps, mode, codec, channels, sample_rate)
+                   && (mode == DirectPlayMode::Forced || caps.audio_layout_supports(codec, channels))
+           }
+          PATCH
+          git apply --check "$RUNNER_TEMP/truehd/test.patch"
+          git apply "$RUNNER_TEMP/truehd/test.patch"
+      - uses: ./.github/actions/host-rust
+        with:
+          sdl: "true"
+      - name: Reproduce the original failure
+        shell: bash
+        run: |
+          set -euo pipefail
+          if make test-crate C=plx_media T=uri_restored_truehd_admission_is_scoped 2>&1 | tee "$RUNNER_TEMP/baseline.log"; then
+            echo "::error::The original regression did not fail as expected."
+            exit 1
+          fi
+          grep -E 'test .*uri_restored_truehd_admission_is_scoped .*FAILED' "$RUNNER_TEMP/baseline.log"
+          grep -E 'test result: FAILED.*1 failed' "$RUNNER_TEMP/baseline.log"
+      - name: Apply and verify the fix
+        shell: bash
+        run: |
+          set -euo pipefail
+          git apply --check "$RUNNER_TEMP/truehd/fix.patch"
+          git apply "$RUNNER_TEMP/truehd/fix.patch"
+          make test-crate C=plx_media T=uri_restored_truehd_admission_is_scoped
+          make test-crate C=plx_media T=auto_and_forced_agree_on_the_dca_spelling
+          git diff --check
+          git diff -- rust-modules/media/src/route/plan.rs rust-modules/media/src/route/plan_track_selection_tests.rs > "$RUNNER_TEMP/truehd/verified.patch"
+          test -s "$RUNNER_TEMP/truehd/verified.patch"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-truehd-source
+          path: ${{ runner.temp }}/truehd/verified.patch
+          if-no-files-found: error
+  build:
+    name: Build separate webOS IPK
+    needs: regression
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: plyn-tv/plyn
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verified-truehd-source
+          path: ${{ runner.temp }}/truehd
+      - name: Apply precisely the tested source patch
+        run: |
+          git apply --check "$RUNNER_TEMP/truehd/verified.patch"
+          git apply "$RUNNER_TEMP/truehd/verified.patch"
+          git diff --check
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/deps-cache
+      - id: ndk
+        uses: ./.github/actions/webos-ndk
+      - name: Build isolated app without debug remote triggers
+        shell: bash
+        env:
+          WEBOS_SDK: ${{ steps.ndk.outputs.sdk-dir }}
+          PLX_SENTRY_DSN: ""
+          PLX_POSTHOG_KEY: ""
+          PLX_SENTRY_DSN_DEV: ""
+          PLX_POSTHOG_KEY_DEV: ""
+        run: |
+          set -euo pipefail
+          make -j2 ipk FLAVOR=debug RELEASE=1 PLAYBACK_BACKENDS=both WEBOS_SDK="$WEBOS_SDK"
+          ./ci/check-elf.sh
+          REQUIRE_PACKAGE=1 python3 ci/check-package.py
+      - name: Verify app identity and record checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          import json, pathlib
+          files = list(pathlib.Path("ipkroot/data/usr/palm/applications").glob("*/appinfo.json"))
+          assert len(files) == 1, files
+          manifest = json.loads(files[0].read_text())
+          assert manifest["id"] == "com.beb.plxnative.debug", manifest["id"]
+          print("Separate application:", manifest["id"], manifest["title"])
+          PYCODE
+          mkdir -p "$RUNNER_TEMP/delivery"
+          shopt -s nullglob
+          files=(pkg/com.beb.plxnative.debug_*_arm.ipk)
+          test "${#files[@]}" -eq 1
+          cp "${files[0]}" "$RUNNER_TEMP/delivery/"
+          cp "$RUNNER_TEMP/truehd/verified.patch" "$RUNNER_TEMP/delivery/"
+          cd "$RUNNER_TEMP/delivery"
+          sha256sum *.ipk > SHA256SUMS.txt
+          printf '%s\n' "$SOURCE_REF" > SOURCE-COMMIT.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: plyn-truehd-test-ipk
+          path: ${{ runner.temp }}/delivery/
+          if-no-files-found: error
