@@ -730,6 +730,36 @@ jobs:
           git apply "$RUNNER_TEMP/truehd/v3-delta.patch"
           git apply --check "$RUNNER_TEMP/truehd/mp7-v4.patch"
           git apply "$RUNNER_TEMP/truehd/mp7-v4.patch"
+          # The distinct fork brand is a complete title, not an upstream flavour suffix.
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          p = Path("ci/mkipk.py")
+          s = p.read_text()
+          old = '    if app["id"] == STORE_ID:\n        suffix = ""\n    else:'
+          new = '    is_mp7 = app["id"] == "com.beb.plxnative.mp7"\n    if is_mp7 and app["title"] != "MP7 Media":\n        raise SystemExit("Unexpected MP7 launcher identity")\n    if app["id"] == STORE_ID or is_mp7:\n        suffix = ""\n    else:'
+          assert s.count(old) == 1
+          s = s.replace(old, new)
+          old = '        staged_loc = {**loc, "title": STORE_TITLE if is_store_app else (loc["title"] + suffix)}'
+          new = '        staged_loc = {**loc, "title": (app["title"] if is_mp7 else STORE_TITLE if is_store_app else loc["title"] + suffix)}'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new))
+          PYCODE
+          # Exercise the actual packager's localized descriptor transform before ARM compilation.
+          python3 - <<'PYCODE'
+          import json, pathlib, sys, tempfile
+          sys.path.insert(0, "ci")
+          import mkipk
+          root = pathlib.Path.cwd()
+          with tempfile.TemporaryDirectory() as tmp:
+              data = pathlib.Path(tmp)
+              for identity, title in [("com.beb.plxnative.mp7", "MP7 Media"), ("com.beb.plxnative", "Plyn"), ("com.beb.plxnative.nightly", "Plyn Nightly")]:
+                  locales = mkipk.stage_resources(root, data, {"id": identity, "title": title})
+                  assert locales, "no launcher locales"
+                  for loc in locales:
+                      f = data / "usr/palm/applications" / identity / "resources" / loc / "appinfo.json"
+                      assert json.loads(f.read_text())["title"] == title, (identity, loc)
+              print("MP7 and upstream localized launcher identities verified")
+          PYCODE
           git diff --check
           git diff -- > "$RUNNER_TEMP/truehd/before-tests.patch"
       - uses: ./.github/actions/host-rust
