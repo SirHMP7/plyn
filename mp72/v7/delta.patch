@@ -1,0 +1,326 @@
+diff --git a/Makefile b/Makefile
+index d5b132f..0a56dcf 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1350,6 +1350,9 @@ endif
+ # (grey NIGHTLY) for nightly — because all three tiles sit side by side in one launcher.
+ ICONDIR   = $(if $(filter nightly,$(FLAVOR)),pkg/nightly,pkg/dev)
+ ICONS     = $(if $(filter stable,$(FLAVOR)),pkg/icon.png pkg/largeIcon.png,$(ICONDIR)/icon.png $(ICONDIR)/largeIcon.png)
++ifeq ($(FLAVOR),debug)
++ICONS += pkg/dev/mp72-05-icon.png pkg/dev/mp72-05-largeIcon.png
++endif
+ ifeq ($(STORE),1)
+ ICONS     = pkg/icon.png pkg/largeIcon.png
+ endif
+diff --git a/ci/check-package.py b/ci/check-package.py
+index c36d416..c69e342 100755
+--- a/ci/check-package.py
++++ b/ci/check-package.py
+@@ -1881,6 +1881,11 @@ expected = {
+     "subfont-arimo-bold.ttf", "OFL-subtitle-fonts.txt", "subscene-day.jpg", "subscene-night.jpg", "subscene-dusk.jpg",
+     "THIRD-PARTY-NOTICES.md", "LICENSE", "LICENSING.md", "TRADEMARKS.md", *NEEDED_LICENCES,
+ }
++if appinfo["id"] == "com.beb.plxnative.mp7":
++    expected.update({appinfo["icon"], appinfo["largeIcon"]})
++    for key, name in (("icon", "icon.png"), ("largeIcon", "largeIcon.png")):
++        check((PAYLOAD / appinfo[key]).read_bytes() == (PAYLOAD / name).read_bytes(),
++              f"MP72 cache-busted {key} matches approved icon")
+ if IS_STORE:
+     expected.add("plyn-roots.pem")
+ data_blob = None
+diff --git a/ci/flavor.py b/ci/flavor.py
+index 8c25c60..bf908cc 100755
+--- a/ci/flavor.py
++++ b/ci/flavor.py
+@@ -109,7 +109,10 @@ def appinfo_for(flavor: str, nightly_date: "str | None" = None) -> dict:
+     # title is a product decision ("Plyn Nightly", capitalised) rather than the bare lowercase
+     # suffix debug uses, so it is spelled out rather than titlecased generically.
+     suffix = "Nightly" if flavor == "nightly" else "MP7"
+-    a["title"] = "MP72 Media" if flavor == "debug" else f"{a['title']} {suffix}"
++    a["title"] = "MP72 Media 0.5" if flavor == "debug" else f"{a['title']} {suffix}"
++    if flavor == "debug":
++        a["icon"] = "mp72-05-icon.png"
++        a["largeIcon"] = "mp72-05-largeIcon.png"
+     # NIGHTLY ONLY: the package version itself moves — to the next minor (or next patch, on a
+     # maintenance line) with the CUT DATE as its patch (`version_rule.nightly_package_triplet`),
+     # e.g. `0.7.20260919`. Two properties are wanted and both come from that. It is ahead of
+@@ -183,7 +186,7 @@ def _selftest() -> int:
+     # Everything else must be untouched. A drifted `requiredMemory` or `transparent` is a
+     # behaviour change that would show up only on the television, on the flavour nobody releases.
+     moved = {k for k in tracked_appinfo if dbg.get(k) != tracked_appinfo[k]}
+-    check(moved == {"id", "title"},
++    check(moved == {"id", "title", "icon", "largeIcon"},
+           f"only id and title differ between debug and stable (also saw {sorted(moved - {'id', 'title'})})")
+ 
+     # Nightly is a different app too, AND its package version moves ahead of the tracked one —
+diff --git a/ipkroot/ctl/control b/ipkroot/ctl/control
+index b903b45..b0fec1a 100644
+--- a/ipkroot/ctl/control
++++ b/ipkroot/ctl/control
+@@ -1,5 +1,5 @@
+ Package: com.beb.plxnative
+-Version: 0.11.1
++Version: 0.11.2
+ Section: misc
+ Priority: optional
+ Architecture: arm
+diff --git a/pkg/appinfo.json b/pkg/appinfo.json
+index f981d85..03f0fd6 100644
+--- a/pkg/appinfo.json
++++ b/pkg/appinfo.json
+@@ -1,6 +1,6 @@
+ {
+   "id": "com.beb.plxnative",
+-  "version": "0.11.1",
++  "version": "0.11.2",
+   "vendor": "beb",
+   "type": "native",
+   "main": "plxnative",
+diff --git a/rust-modules/Cargo.lock b/rust-modules/Cargo.lock
+index 0171f2d..d7f6a52 100644
+--- a/rust-modules/Cargo.lock
++++ b/rust-modules/Cargo.lock
+@@ -1077,7 +1077,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "plxnative-modules"
+-version = "0.11.1"
++version = "0.11.2"
+ dependencies = [
+  "image",
+  "libc",
+diff --git a/rust-modules/Cargo.toml b/rust-modules/Cargo.toml
+index 9b3dc11..ecd7d03 100644
+--- a/rust-modules/Cargo.toml
++++ b/rust-modules/Cargo.toml
+@@ -44,7 +44,7 @@ name = "plxnative-modules"
+ # rather than equal to it: build.rs publishes `PLX_VERSION`, which is this number exactly for a
+ # RELEASE build and the next minor plus `-dev` for every other build, so a working tree does not
+ # report itself as the last published release.
+-version = "0.11.1"
++version = "0.11.2"
+ edition = "2021"
+ # The crate is linked into the C app as a staticlib (see [lib] below) and is never published to
+ # crates.io, so these are not for a registry — they are so `cargo metadata` and any SBOM tool agree
+diff --git a/rust-modules/media/src/player/mod.rs b/rust-modules/media/src/player/mod.rs
+index 3cd2ad0..0203292 100644
+--- a/rust-modules/media/src/player/mod.rs
++++ b/rust-modules/media/src/player/mod.rs
+@@ -1017,8 +1017,8 @@ fn support_line_of(i: &plx_os::tv::device::Info, hw: &plx_os::tv::device::Hardwa
+     let set: &str = if set.is_empty() { plx_os::i18n::msg::settings_login_unknown_device() } else { &set };
+     format!(
+         "{} {} · {} · {} · {}",
+-        plx_plex::plex::identity::PRODUCT,
+-        plx_plex::plex::identity::version(),
++        plx_plex::plex::identity::display_product(),
++        plx_plex::plex::identity::display_version(),
+         plx_os::i18n::webos_release_line(i),
+         set,
+         kind.code()
+diff --git a/rust-modules/media/src/route/decision.rs b/rust-modules/media/src/route/decision.rs
+index 797fd75..a3352eb 100644
+--- a/rust-modules/media/src/route/decision.rs
++++ b/rust-modules/media/src/route/decision.rs
+@@ -1630,7 +1630,13 @@ impl PlaybackSession {
+         known_position_ns: Option<i64>) -> bool {
+         let Some(policy) = self.backend_policy.as_ref() else { return false; };
+         if self.direct_play_mode == DirectPlayMode::Forced && self.attempt_caps().dts_restored {
+-            return false; // Preserve original native failure; no compatible fallback under Force on MP7.
++            // MP72 0.5: a failed AC3/EAC3 URI may cross once to an exact Feed offer.
++            // Forced policy still refuses non-exact offers; never relax the HBR contract.
++            let lossy_dolby = matches!(plx_os::devcaps::audio_codec_id(&self.stream_acodec).as_ref(), "ac3" | "eac3");
++            if !(plx_plex::plex::identity::is_mp72() && lossy_dolby && self.backends.feed
++                && policy.has_remaining_backend(plx_playback_contract::BackendKind::Feed)) {
++                return false;
++            }
+         }
+         self.attempt_view.backend() == Some(crate::player::attempt_view::Backend::Uri)
+             && self.attempt_view.attempt() == Some(attempt)
+diff --git a/rust-modules/media/src/route/plan.rs b/rust-modules/media/src/route/plan.rs
+index cf3858b..0d7601c 100644
+--- a/rust-modules/media/src/route/plan.rs
++++ b/rust-modules/media/src/route/plan.rs
+@@ -2382,11 +2382,14 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
+                 audio_contract: env.audio_enhancements };
+             plan.source_selection = Some(source_selection);
+             // The guards that skip qualification, and the reason each leaves on the plan.
+-            let prefer_feed = env.backends.feed && env.caps.dts_restored
+-                && plan.playing.as_ref().is_some_and(|p| p.dovi.present)
+-                && lang_matches("de", &source_audio_lang)
+-                && mp72_dv_feed_audio(source_audio.as_ref().map_or(acodec, |(_, codec, _)| codec.as_str()));
+-            if prefer_feed { crate::player::log("MP72 V6: German Dolby Digital(+)/Dolby Vision uses Feed"); }
++            let prefer_feed = plx_plex::plex::identity::is_mp72() && env.backends.feed && !env.preview
++                && source_audio.as_ref().and_then(|(i, _, _)| usize::try_from(*i).ok())
++                    .and_then(|i| tracks.get(i)).is_some_and(mp72_prefer_feed_track);
++            if plx_plex::plex::identity::is_mp72() && !env.preview {
++                crate::player::log(&format!("MP72 0.5 route: selected audio sid={} codec={} lang={} feed_available={} prefer_feed={}",
++                    source_selection.audio_sid, source_audio.as_ref().map_or(acodec, |(_, c, _)| c.as_str()),
++                    source_audio_lang, env.backends.feed, prefer_feed));
++            }
+             plan.uri_decline = match env.uri_preflight_port.as_ref() {
+                 Some(_) if prefer_feed => Some(super::uri_preflight::UriDecline::NotOffered),
+                 None => Some(super::uri_preflight::UriDecline::NoPort),
+@@ -4607,6 +4610,11 @@ fn refused_audio_codec(
+ /// choice, else the file default), before any eligible-codec filter or sibling stand-in. It
+ /// names the source for [`SourceSelection`] and the URI qualifier; it never ranks or replaces the
+ /// track a Direct Play pass picks, so it changes no Auto or Force route.
++fn mp72_prefer_feed_track(track: &plx_data::metadata::Stream) -> bool {
++    mp72_dv_feed_audio(&track.codec) && (
++        lang_matches("de", &track.lang_code) || lang_matches("de", &track.language_tag)
++        || ["german", "deutsch"].iter().any(|name| track.lang.eq_ignore_ascii_case(name)))
++}
+ fn mp72_dv_feed_audio(codec: &str) -> bool {
+     matches!(codec.to_ascii_lowercase().as_str(), "ac3" | "eac3" | "ac-3" | "ec-3")
+ }
+@@ -4615,6 +4623,15 @@ fn mp72_dv_feed_audio(codec: &str) -> bool {
+ fn mp72_dv_feed_audio_preserves_high_bitrate_codecs() {
+     for c in ["ac3", "eac3", "ac-3", "ec-3"] { assert!(mp72_dv_feed_audio(c)); }
+     for c in ["truehd", "mlp", "dts", "dca"] { assert!(!mp72_dv_feed_audio(c)); }
++    let track = |codec: &str, code: &str, tag: &str, name: &str| plx_data::metadata::Stream {
++        codec: codec.into(), lang_code: code.into(), language_tag: tag.into(), lang: name.into(),
++        ..Default::default()
++    };
++    assert!(mp72_prefer_feed_track(&track("ac3", "ger", "", "")));
++    assert!(mp72_prefer_feed_track(&track("eac3", "", "de-DE", "")));
++    assert!(mp72_prefer_feed_track(&track("ac3", "", "", "Deutsch")));
++    assert!(!mp72_prefer_feed_track(&track("ac3", "eng", "", "English")));
++    assert!(!mp72_prefer_feed_track(&track("truehd", "deu", "", "Deutsch")));
+ }
+ 
+ fn pick_source_audio(
+diff --git a/rust-modules/plex/src/plex/identity.rs b/rust-modules/plex/src/plex/identity.rs
+index c6aafe3..588c1db 100644
+--- a/rust-modules/plex/src/plex/identity.rs
++++ b/rust-modules/plex/src/plex/identity.rs
+@@ -34,6 +34,9 @@
+ 
+ /// The product name. Unique, and not `Plex …` anything.
+ pub const PRODUCT: &str = "Plyn";
++pub fn is_mp72() -> bool { plx_base::paths::app_id() == "com.beb.plxnative.mp7" }
++pub fn display_product() -> &'static str { if is_mp72() { "MP72 Media" } else { PRODUCT } }
++pub fn display_version() -> &'static str { if is_mp72() { "0.5" } else { version() } }
+ 
+ /// The app version, handed in by the application: `plx_plex` cannot see `PLX_VERSION`, because a
+ /// `cargo:rustc-env` reaches one crate only and the rule that derives it (`rust-modules/build.rs`)
+diff --git a/rust-modules/screens/src/legal.rs b/rust-modules/screens/src/legal.rs
+index 60e4743..a9f4480 100644
+--- a/rust-modules/screens/src/legal.rs
++++ b/rust-modules/screens/src/legal.rs
+@@ -145,7 +145,12 @@ static FFMPEG: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(plx_
+ static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| plx_os::i18n::msg::settings_legal_source_body(build_sha()));
+ static TRADEMARKS: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(plx_os::i18n::msg::settings_legal_trademarks_body);
+ static CONTACT: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(plx_os::i18n::msg::settings_legal_contact_body);
+-static ABOUT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| plx_os::i18n::msg::settings_about_body(build_sha(), plx_plex::plex::identity::version()));
++static ABOUT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
++    let about = plx_os::i18n::msg::settings_about_body(build_sha(), plx_plex::plex::identity::version());
++    if plx_plex::plex::identity::is_mp72() {
++        format!("MP72 Media {}\n\n{}", plx_plex::plex::identity::display_version(), about)
++    } else { about }
++});
+ 
+ /// The short commit this binary was built from, handed in by the application: `PLX_BUILD_SHA` is a
+ /// `cargo:rustc-env` of the application crate's build script and reaches that one crate only, and
+diff --git a/rust-modules/screens/src/settings.rs b/rust-modules/screens/src/settings.rs
+index d785478..56c0687 100644
+--- a/rust-modules/screens/src/settings.rs
++++ b/rust-modules/screens/src/settings.rs
+@@ -1525,7 +1525,9 @@ fn root_form_with_extension(inputs: &RootInputs, extension_row: Option<&crate::r
+         RootId::About,
+         RowKind::Nav(SettingsPage::About),
+         Action::Door,
+-        Row::new(plx_os::i18n::msg::settings_about_title()).chevron(true),
++        if plx_plex::plex::identity::is_mp72() {
++            Row::new("MP72 Media").value(plx_plex::plex::identity::display_version()).chevron(true)
++        } else { Row::new(plx_os::i18n::msg::settings_about_title()).chevron(true) },
+     );
+     Form::new()
+         .section(libraries)
+diff --git a/rust-modules/src/app/diagnostics.rs b/rust-modules/src/app/diagnostics.rs
+index af2fed7..a13a19d 100644
+--- a/rust-modules/src/app/diagnostics.rs
++++ b/rust-modules/src/app/diagnostics.rs
+@@ -342,9 +342,9 @@ impl SweepHistory {
+         self.prev_at = now;
+         self.push(SweepSample {
+             valid: true,
+-            budget_kbps: d.abr_safe_kbps,
++            budget_kbps: if d.backend == Some(plx_media::player::attempt_view::Backend::Uri) { -1 } else { d.abr_safe_kbps },
+             demand_kbps: chart_demand_kbps(d, selected),
+-            activity_kbps,
++            activity_kbps: if d.backend == Some(plx_media::player::attempt_view::Backend::Uri) { -1 } else { activity_kbps },
+             buffer_ms: observed_buffer_ms(d).unwrap_or(-1),
+         });
+     }
+@@ -452,7 +452,9 @@ impl Diagnostics {
+             plx_media::route::quality(),
+             now,
+         );
+-        self.chart_values = chart_values(&self.history);
++        self.chart_values = if d.backend == Some(plx_media::player::attempt_view::Backend::Uri) {
++            ["Not measured".into(), "Not exposed by URI".into(), "Not exposed by URI".into()]
++        } else { chart_values(&self.history) };
+         // The caller owns presentation authority; update reports this sample edge.
+     }
+ }
+@@ -493,8 +495,8 @@ fn header(ps: &plx_media::route::PlaybackSession, d: &plx_media::player::Diag, n
+             plx_os::devcaps::dv::capability().compact_display(),
+             &vh.to_string(),
+             &os,
+-            if plx_base::paths::app_id() == "com.beb.plxnative.mp7" { "MP72 Media V6" } else { plx_plex::plex::identity::PRODUCT },
+-            plx_plex::plex::identity::version(),
++            plx_plex::plex::identity::display_product(),
++            plx_plex::plex::identity::display_version(),
+             &vw.to_string(),
+         ),
+         playback_line(ps, d, now, paused),
+@@ -736,6 +738,9 @@ fn pipeline_rows(ps: &plx_media::route::PlaybackSession, d: &plx_media::player::
+             if atmos { audio.push_str(" · Atmos"); }
+             if dts_hd { audio.push_str(" · DTS-HD ext"); }
+         }
++        if let Some(selection) = ps.source_selection() {
++            audio.push_str(&format!(" · SID {}", selection.audio_sid));
++        }
+         audio.push_str(" (declared); eARC unmeasured");
+     }
+     #[cfg(feature = "play-feed")]
+@@ -1122,7 +1127,17 @@ fn model_rows(ps: &plx_media::route::PlaybackSession, d: &plx_media::player::Dia
+     let mut v = Vec::with_capacity(RIGHT_ROWS);
+     if d.backend == Some(plx_media::player::attempt_view::Backend::Uri) {
+         let unknown = plx_os::i18n::msg::browse_diagnostics_unknown();
+-        for label in [
++        let selection = ps.source_selection();
++        let values = [
++            "Native URI".to_string(),
++            if plx_media::route::is_transcoding(ps) { "Server conversion".into() } else { "Original / direct".into() },
++            "Not exposed by URI".into(), "Not measured".into(), "Not exposed by URI".into(),
++            "Not assessed".into(),
++            selection.map_or_else(|| unknown.into(), |s| format!("Audio SID {}", s.audio_sid)),
++            selection.map_or_else(|| unknown.into(), |s| format!("Subtitle SID {}", s.subtitle_sid)),
++            ps.pms_decline().map_or_else(|| "No Feed telemetry".into(), |why| format!("{why:?}")),
++        ];
++        for (label, value) in [
+             plx_os::i18n::msg::browse_diagnostics_field_mode(),
+             plx_os::i18n::msg::browse_diagnostics_field_quality(),
+             plx_os::i18n::msg::browse_diagnostics_field_sample(),
+@@ -1132,8 +1147,8 @@ fn model_rows(ps: &plx_media::route::PlaybackSession, d: &plx_media::player::Dia
+             plx_os::i18n::msg::browse_diagnostics_field_acquisition(),
+             plx_os::i18n::msg::browse_diagnostics_field_action(),
+             plx_os::i18n::msg::browse_diagnostics_field_reason(),
+-        ] {
+-            v.push(Field::new(label, unknown));
++        ].into_iter().zip(values) {
++            v.push(Field::new(label, value));
+         }
+         return v;
+     }
+@@ -2105,7 +2120,9 @@ mod tests {
+         assert_eq!(rows[5].val.as_deref(), Some("Native: 00:00:42 / 00:02:00"));
+         let right = model_rows(&ps, &measured);
+         assert_eq!(right.len(), RIGHT_ROWS);
+-        assert!(right.iter().all(|row| row.val.as_deref() == Some(unknown)));
++        assert_eq!(right[0].val.as_deref(), Some("Native URI"));
++        assert_eq!(right[2].val.as_deref(), Some("Not exposed by URI"));
++        assert_eq!(right[3].val.as_deref(), Some("Not measured"));
+     }
+ 
+     /// The top of the transport's control row, as the layout reports it (`HudGeometry`): the line the
