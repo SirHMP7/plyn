@@ -1,0 +1,676 @@
+diff --git a/Makefile b/Makefile
+index 0a56dcf..82ca874 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1351,7 +1351,7 @@ endif
+ ICONDIR   = $(if $(filter nightly,$(FLAVOR)),pkg/nightly,pkg/dev)
+ ICONS     = $(if $(filter stable,$(FLAVOR)),pkg/icon.png pkg/largeIcon.png,$(ICONDIR)/icon.png $(ICONDIR)/largeIcon.png)
+ ifeq ($(FLAVOR),debug)
+-ICONS += pkg/dev/mp72-05-icon.png pkg/dev/mp72-05-largeIcon.png
++ICONS += pkg/dev/mp72-06-icon.png pkg/dev/mp72-06-largeIcon.png
+ endif
+ ifeq ($(STORE),1)
+ ICONS     = pkg/icon.png pkg/largeIcon.png
+diff --git a/ci/flavor.py b/ci/flavor.py
+index bf908cc..837a5a8 100755
+--- a/ci/flavor.py
++++ b/ci/flavor.py
+@@ -109,10 +109,10 @@ def appinfo_for(flavor: str, nightly_date: "str | None" = None) -> dict:
+     # title is a product decision ("Plyn Nightly", capitalised) rather than the bare lowercase
+     # suffix debug uses, so it is spelled out rather than titlecased generically.
+     suffix = "Nightly" if flavor == "nightly" else "MP7"
+-    a["title"] = "MP72 Media 0.5" if flavor == "debug" else f"{a['title']} {suffix}"
++    a["title"] = "MP72 Media 0.6" if flavor == "debug" else f"{a['title']} {suffix}"
+     if flavor == "debug":
+-        a["icon"] = "mp72-05-icon.png"
+-        a["largeIcon"] = "mp72-05-largeIcon.png"
++        a["icon"] = "mp72-06-icon.png"
++        a["largeIcon"] = "mp72-06-largeIcon.png"
+     # NIGHTLY ONLY: the package version itself moves — to the next minor (or next patch, on a
+     # maintenance line) with the CUT DATE as its patch (`version_rule.nightly_package_triplet`),
+     # e.g. `0.7.20260919`. Two properties are wanted and both come from that. It is ahead of
+diff --git a/ipkroot/ctl/control b/ipkroot/ctl/control
+index b0fec1a..ad15035 100644
+--- a/ipkroot/ctl/control
++++ b/ipkroot/ctl/control
+@@ -1,5 +1,5 @@
+ Package: com.beb.plxnative
+-Version: 0.11.2
++Version: 0.11.3
+ Section: misc
+ Priority: optional
+ Architecture: arm
+diff --git a/pkg/appinfo.json b/pkg/appinfo.json
+index 03f0fd6..18bd0e9 100644
+--- a/pkg/appinfo.json
++++ b/pkg/appinfo.json
+@@ -1,6 +1,6 @@
+ {
+   "id": "com.beb.plxnative",
+-  "version": "0.11.2",
++  "version": "0.11.3",
+   "vendor": "beb",
+   "type": "native",
+   "main": "plxnative",
+diff --git a/rust-modules/Cargo.lock b/rust-modules/Cargo.lock
+index d7f6a52..72d6d70 100644
+--- a/rust-modules/Cargo.lock
++++ b/rust-modules/Cargo.lock
+@@ -1077,7 +1077,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "plxnative-modules"
+-version = "0.11.2"
++version = "0.11.3"
+ dependencies = [
+  "image",
+  "libc",
+diff --git a/rust-modules/Cargo.toml b/rust-modules/Cargo.toml
+index ecd7d03..3cc76aa 100644
+--- a/rust-modules/Cargo.toml
++++ b/rust-modules/Cargo.toml
+@@ -44,7 +44,7 @@ name = "plxnative-modules"
+ # rather than equal to it: build.rs publishes `PLX_VERSION`, which is this number exactly for a
+ # RELEASE build and the next minor plus `-dev` for every other build, so a working tree does not
+ # report itself as the last published release.
+-version = "0.11.2"
++version = "0.11.3"
+ edition = "2021"
+ # The crate is linked into the C app as a staticlib (see [lib] below) and is never published to
+ # crates.io, so these are not for a registry — they are so `cargo metadata` and any SBOM tool agree
+diff --git a/rust-modules/media/src/player/adapter.rs b/rust-modules/media/src/player/adapter.rs
+index bdf6942..9c0af8c 100644
+--- a/rust-modules/media/src/player/adapter.rs
++++ b/rust-modules/media/src/player/adapter.rs
+@@ -1094,6 +1094,51 @@ impl PlayerAdapter {
+         crate::route::commit_audio_pick(ps, audio, memo)
+     }
+ 
++    /// Re-selecting a track already confirmed by this native player is not a new decoder choice.
++    pub fn mp72_uri_audio_already_selected(&self, ps: &crate::route::PlaybackSession, sid: i64) -> bool {
++        let snapshot = self.backend_snapshot();
++        ps.attempt_view().backend() == Some(super::attempt_view::Backend::Uri)
++            && self.uri_route_attempt.is_some()
++            && self.uri_route_attempt == ps.attempt_view().attempt()
++            && snapshot.attempt == self.uri_route_attempt.map(|a| a.contract_id())
++            && snapshot.backend == Some(BackendKind::Uri)
++            && snapshot.phase == plx_playback_contract::Phase::Active
++            && self.pending_uri_audio.is_none() && !self.uri_stop_requested
++            && crate::route::cur_audio_sid(ps) == sid
++            && u64::try_from(sid).ok().is_some_and(|id| snapshot.audio_track.is_some_and(|fact|
++                fact.value == plx_playback_contract::TrackFact::Selected(id)))
++    }
++
++    /// MP72 original playback with native subtitles already Off: switching a separate local
++    /// SRT/PGS reader must not call selectTrack, setSubtitleEnable, Stop, or Start on that player.
++    pub fn commit_mp72_overlay_track(&mut self, ps: &mut crate::route::PlaybackSession,
++        subs: &[plx_data::metadata::Stream], ordinal: i32, sid: i64,
++        forced_lang: Option<&str>, memo: Option<plx_plex::plex::session::prefs::SubtitleMemo>) -> bool {
++        if !crate::route::mp72_uri_overlay_available(ps)
++            || self.uri_offer_id != Some(crate::route::backend_policy::OfferId::URI_ORIGINAL)
++            || self.uri_stop_requested || self.uri_finalized
++            || self.pending_uri_audio.is_some() || self.pending_uri_subtitle.is_some()
++            || crate::route::play_pending()
++            || self.uri_delivers_captions()
++            || !mp72_native_subtitle_off(self.backend_snapshot(),
++                ps.attempt_view().attempt().map(|a| a.contract_id()))
++            || self.uri_route_attempt != ps.attempt_view().attempt()
++            || !mp72_overlay_pick_supported(subs, ordinal, sid) {
++            return false;
++        }
++        let same = crate::route::cur_sub_sid(ps) == sid;
++        if !same {
++            // Cancel and join the previous caption reader before publishing a new selection.
++            self.mp72_uri_reader = None;
++            super::sidecar::deselect();
++            super::request_subtitle(-1);
++        }
++        crate::route::confirm_mp72_overlay_pick(ps, ordinal, sid, forced_lang, memo);
++        if !same { self.sync_mp72_uri_reader(ps); }
++        crate::player::log(&format!("MP72 overlay: SID {sid}, ordinal {ordinal}; native player unchanged"));
++        true
++    }
++
+     pub fn commit_subtitle_track(&mut self, ps: &mut crate::route::PlaybackSession,
+         ordinal: i32, stream_id: i64, sidecar_key: Option<String>, sidecar_codec: String,
+         memo: Option<plx_plex::plex::session::prefs::SubtitleMemo>) -> bool {
+@@ -1903,7 +1948,9 @@ impl PlayerAdapter {
+         if self.uri_delivers_captions() || self.uri_stop_requested || self.uri_finalized
+             || self.uri_seek_awaiting_position.is_some() || facts.seek_pending_ns.is_some()
+             || matches!(facts.status, Some(PlaybackState::Seeking | PlaybackState::Error | PlaybackState::Idle))
+-            || target.is_none() || attempt.is_none() {
++            || target.is_none() || attempt.is_none()
++            || self.uri_route_attempt != ps.attempt_view().attempt()
++            || !mp72_native_subtitle_off(self.backend_snapshot(), attempt) {
+             self.mp72_uri_reader = None;
+             return;
+         }
+@@ -3378,3 +3425,52 @@ mod load_outcome_tests {
+         FEED_TX.reset();
+     }
+ }
++
++/// A native report for another attempt, a pending start or a selected native track cannot
++/// authorize an app-only subtitle change.
++fn mp72_native_subtitle_off(snapshot: &plx_playback_contract::Snapshot,
++    attempt: Option<AttemptId>) -> bool {
++    attempt.is_some() && snapshot.attempt == attempt
++        && snapshot.backend == Some(BackendKind::Uri)
++        && snapshot.phase == plx_playback_contract::Phase::Active
++        && snapshot.subtitle_track.is_some_and(|fact| fact.value == plx_playback_contract::TrackFact::Off)
++}
++fn mp72_overlay_pick_supported(subs: &[plx_data::metadata::Stream], ordinal: i32, sid: i64) -> bool {
++    if sid == 0 { return ordinal < 0; }
++    sid > 0 && ordinal >= 0 && subs.iter().enumerate().any(|(i, sub)|
++        sub.id == sid && !sub.external && crate::route::uri_preflight::mp72_overlay_codec(&sub.codec)
++        && plx_data::metadata::sub_render_ordinal(subs, i) == ordinal)
++}
++
++#[cfg(test)]
++mod mp72_overlay_regressions {
++    use super::*;
++    use plx_playback_contract::{EvidenceSource, Observed, Phase, Snapshot, TrackFact};
++    #[test]
++    fn mp72_local_overlay_requires_exact_native_off_proof() {
++        let attempt = AttemptId::new(1, 2);
++        let mut snapshot = Snapshot { attempt: Some(attempt), backend: Some(BackendKind::Uri),
++            phase: Phase::Active, subtitle_track: Some(Observed { value: TrackFact::Off,
++                from: EvidenceSource::BackendReport }), ..Default::default() };
++        assert!(mp72_native_subtitle_off(&snapshot, Some(attempt)));
++        assert!(!mp72_native_subtitle_off(&snapshot, Some(AttemptId::new(1, 1))));
++        snapshot.subtitle_track = None;
++        assert!(!mp72_native_subtitle_off(&snapshot, Some(attempt)));
++        snapshot.subtitle_track = Some(Observed { value: TrackFact::Selected(5), from: EvidenceSource::BackendReport });
++        assert!(!mp72_native_subtitle_off(&snapshot, Some(attempt)));
++    }
++    #[test]
++    fn mp72_local_overlay_accepts_off_and_exact_embedded_srt_pgs_only() {
++        let subs = vec![
++            plx_data::metadata::Stream { id: 11, index: 4, codec: "srt".into(), ..Default::default() },
++            plx_data::metadata::Stream { id: 12, index: 5, codec: "pgs".into(), ..Default::default() },
++            plx_data::metadata::Stream { id: 13, index: 6, codec: "srt".into(), external: true, ..Default::default() },
++        ];
++        assert!(mp72_overlay_pick_supported(&subs, -1, 0));
++        assert!(mp72_overlay_pick_supported(&subs, plx_data::metadata::sub_render_ordinal(&subs, 0), 11));
++        assert!(mp72_overlay_pick_supported(&subs, plx_data::metadata::sub_render_ordinal(&subs, 1), 12));
++        assert!(!mp72_overlay_pick_supported(&subs, 99, 11));
++        assert!(!mp72_overlay_pick_supported(&subs, 0, 13));
++        assert!(!mp72_overlay_pick_supported(&subs, 0, 999));
++    }
++}
+diff --git a/rust-modules/media/src/player/backend.rs b/rust-modules/media/src/player/backend.rs
+index 4cd00fc..f389301 100644
+--- a/rust-modules/media/src/player/backend.rs
++++ b/rust-modules/media/src/player/backend.rs
+@@ -473,42 +473,41 @@ mod tests {
+             attempt: A, observation: Observation::Playback(Observed { value: Playback::ReadyAwaitPlay,
+                 from: EvidenceSource::BackendReport }) } });
+         runner.poll(&mut drivers, &());
+-        let audio_command = drivers.sent.last().unwrap().2;
++        let subtitle_command = drivers.sent.last().unwrap().2;
+         let start_command = drivers.sent[0].2;
+         assert_eq!(drivers.sent.last().unwrap().3, Operation::SelectTrack {
+-            kind: plx_playback_contract::TrackKind::Audio, choice: TrackChoice::Selected(3) });
++            kind: plx_playback_contract::TrackKind::Subtitle, choice: TrackChoice::Off });
+         drivers.events.extend([
+             BackendEvent { backend: URI, event: DriverEvent::Observation { attempt: A,
+-                observation: Observation::TrackSelected(Observed { value:
+-                    plx_playback_contract::TrackSelection { kind: plx_playback_contract::TrackKind::Audio, id: 3 },
++                observation: Observation::TrackOff(Observed { value: plx_playback_contract::TrackKind::Subtitle,
+                     from: EvidenceSource::BackendReport }) } },
+             BackendEvent { backend: URI, event: DriverEvent::TrackSettled { attempt: A,
+-                command: start_command, kind: plx_playback_contract::TrackKind::Audio,
+-                choice: TrackChoice::Selected(3) } },
++                command: start_command, kind: plx_playback_contract::TrackKind::Subtitle,
++                choice: TrackChoice::Off } },
+         ]);
+         runner.poll(&mut drivers, &());
+         assert_eq!(drivers.sent.len(), 2, "track fact and stale command cannot advance startup");
+         drivers.events.push(BackendEvent { backend: FEED, event: DriverEvent::TrackSettled {
+-            attempt: A, command: audio_command, kind: plx_playback_contract::TrackKind::Audio,
+-            choice: TrackChoice::Selected(3) } });
++            attempt: A, command: subtitle_command, kind: plx_playback_contract::TrackKind::Subtitle,
++            choice: TrackChoice::Off } });
+         runner.poll(&mut drivers, &());
+         assert_eq!(drivers.sent.len(), 2, "wrong physical backend cannot settle the command");
+         drivers.events.push(BackendEvent { backend: URI, event: DriverEvent::TrackSettled {
+-            attempt: A, command: audio_command, kind: plx_playback_contract::TrackKind::Audio,
+-            choice: TrackChoice::Selected(3) } });
++            attempt: A, command: subtitle_command, kind: plx_playback_contract::TrackKind::Subtitle,
++            choice: TrackChoice::Off } });
+         runner.poll(&mut drivers, &());
+-        let subtitle_command = drivers.sent.last().unwrap().2;
++        let audio_command = drivers.sent.last().unwrap().2;
+         assert_eq!(drivers.sent.last().unwrap().3, Operation::SelectTrack {
+-            kind: plx_playback_contract::TrackKind::Subtitle, choice: TrackChoice::Off });
++            kind: plx_playback_contract::TrackKind::Audio, choice: TrackChoice::Selected(3) });
+         drivers.events.push(BackendEvent { backend: URI, event: DriverEvent::Observation {
+-            attempt: A, observation: Observation::TrackOff(Observed {
+-                value: plx_playback_contract::TrackKind::Subtitle,
++            attempt: A, observation: Observation::TrackSelected(Observed {
++                value: plx_playback_contract::TrackSelection { kind: plx_playback_contract::TrackKind::Audio, id: 3 },
+                 from: EvidenceSource::BackendReport }) } });
+         runner.poll(&mut drivers, &());
+-        assert_eq!(drivers.sent.len(), 3, "track-off observation alone lacks command completion");
++        assert_eq!(drivers.sent.len(), 3, "audio observation alone lacks command completion");
+         drivers.events.push(BackendEvent { backend: URI, event: DriverEvent::TrackSettled {
+-            attempt: A, command: subtitle_command, kind: plx_playback_contract::TrackKind::Subtitle,
+-            choice: TrackChoice::Off } });
++            attempt: A, command: audio_command, kind: plx_playback_contract::TrackKind::Audio,
++            choice: TrackChoice::Selected(3) } });
+         runner.poll(&mut drivers, &());
+         let seek_command = drivers.sent.last().unwrap().2;
+         assert_eq!(drivers.sent.last().unwrap().3, Operation::Seek(ContentTime::from_millis(9_000)));
+diff --git a/rust-modules/media/src/player/backend_startup.rs b/rust-modules/media/src/player/backend_startup.rs
+index 696191f..fd62c3d 100644
+--- a/rust-modules/media/src/player/backend_startup.rs
++++ b/rust-modules/media/src/player/backend_startup.rs
+@@ -29,6 +29,18 @@ struct Plan {
+     initial_play_command: Option<CommandId>,
+ }
+ 
++impl Plan {
++    fn subtitle_off_first(&self) -> bool {
++        self.backend == BackendKind::Uri && self.requirements.subtitle_track == TrackChoice::Off
++    }
++    fn after_audio(&self) -> Stage {
++        if self.subtitle_off_first() { Stage::Seek } else { Stage::Subtitle }
++    }
++    fn after_subtitle(&self) -> Stage {
++        if self.subtitle_off_first() { Stage::Audio } else { Stage::Seek }
++    }
++}
++
+ pub(super) struct Startup { plan: Option<Plan>, foreground: bool }
+ 
+ impl Startup {
+@@ -123,17 +135,19 @@ impl Startup {
+             }
+             Fx::AcceptedObservation { observation: Observation::Playback(value), .. }
+                 if value.value == Playback::ReadyAwaitPlay && plan.stage == Stage::Ready => {
+-                    plan.stage = Stage::Audio;
++                    // Set native captions Off before selecting the audio decoder. Never send
++                    // a subtitle-control operation after a confirmed passthrough selection.
++                    plan.stage = if plan.subtitle_off_first() { Stage::Subtitle } else { Stage::Audio };
+                 }
+             Fx::AcceptedTrackSettled { command, kind: TrackKind::Audio, choice, .. }
+                 if plan.stage == Stage::WaitAudio(Some(command))
+                     && choice == plan.requirements.audio_track => {
+-                    plan.stage = Stage::Subtitle;
++                    plan.stage = plan.after_audio();
+                 }
+             Fx::AcceptedTrackSettled { command, kind: TrackKind::Subtitle, choice, .. }
+                 if plan.stage == Stage::WaitSubtitle(Some(command))
+                     && choice == plan.requirements.subtitle_track => {
+-                    plan.stage = Stage::Seek;
++                    plan.stage = plan.after_subtitle();
+                 }
+             Fx::AcceptedSeekLanded { command, .. }
+                 if plan.stage == Stage::WaitSeek(Some(command)) => {
+@@ -165,14 +179,14 @@ impl Startup {
+         loop {
+             let operation = match plan.stage {
+                 Stage::Audio => match plan.requirements.audio_track {
+-                    TrackChoice::Unspecified => { plan.stage = Stage::Subtitle; continue; }
++                    TrackChoice::Unspecified => { plan.stage = plan.after_audio(); continue; }
+                     choice => {
+                         plan.stage = Stage::WaitAudio(None);
+                         Operation::SelectTrack { kind: TrackKind::Audio, choice }
+                     }
+                 },
+                 Stage::Subtitle => match plan.requirements.subtitle_track {
+-                    TrackChoice::Unspecified => { plan.stage = Stage::Seek; continue; }
++                    TrackChoice::Unspecified => { plan.stage = plan.after_subtitle(); continue; }
+                     choice => {
+                         plan.stage = Stage::WaitSubtitle(None);
+                         Operation::SelectTrack { kind: TrackKind::Subtitle, choice }
+diff --git a/rust-modules/media/src/player/mod.rs b/rust-modules/media/src/player/mod.rs
+index 0203292..74de705 100644
+--- a/rust-modules/media/src/player/mod.rs
++++ b/rust-modules/media/src/player/mod.rs
+@@ -2044,6 +2044,9 @@ pub fn load_v_name(code: u8) -> &'static str {
+ pub struct Diag {
+     /// Origin and sparse facts of the session's current physical attempt.
+     pub backend: Option<attempt_view::Backend>,
++    pub attempt_id: Option<plx_playback_contract::AttemptId>,
++    pub native_audio_track: Option<plx_playback_contract::TrackFact>,
++    pub native_subtitle_track: Option<plx_playback_contract::TrackFact>,
+     pub observed: attempt_view::AttemptFacts,
+     /// Whether the session's composition holds a Feed (`PlaybackSession::backends`): the lab's
+     /// wire spellings of the Feed's rows read `—` when none does.
+@@ -2173,7 +2176,26 @@ impl Diag {
+ }
+ 
+ pub fn diag(ps: &crate::route::PlaybackSession, pa: &adapter::PlayerAdapter) -> Diag {
+-    diag_with(ps, pa.display_facts(), pa.feed_acb_ok())
++    let mut d = diag_with(ps, pa.display_facts(), pa.feed_acb_ok());
++    let attempt = ps.attempt_view().attempt();
++    // A prepared plan or a released predecessor is not a live Feed/URI sample.
++    let owned = attempt.is_some() && match d.backend {
++        Some(attempt_view::Backend::Uri) => pa.active_uri_attempt() == attempt,
++        Some(attempt_view::Backend::Feed) => pa.active_feed_attempt() == attempt,
++        None => false,
++    };
++    if !owned {
++        return Diag { feed_composed: d.feed_composed, source_kbps: d.source_kbps, ..Default::default() };
++    }
++    let snapshot = pa.backend_snapshot();
++    d.attempt_id = attempt.map(|a| a.contract_id());
++    if d.backend == Some(attempt_view::Backend::Uri)
++        && snapshot.backend == Some(plx_playback_contract::BackendKind::Uri)
++        && snapshot.attempt == d.attempt_id {
++        d.native_audio_track = snapshot.audio_track.map(|f| f.value);
++        d.native_subtitle_track = snapshot.subtitle_track.map(|f| f.value);
++    }
++    d
+ }
+ 
+ pub fn diag_with(
+@@ -2200,6 +2222,9 @@ pub fn diag_with(
+     let (video_w, video_h) = observed.raster.unwrap_or((0, 0));
+     Diag {
+         backend,
++        attempt_id: None,
++        native_audio_track: None,
++        native_subtitle_track: None,
+         observed,
+         feed_composed: ps.backends().feed,
+         display,
+diff --git a/rust-modules/media/src/route/decision.rs b/rust-modules/media/src/route/decision.rs
+index a3352eb..264ade0 100644
+--- a/rust-modules/media/src/route/decision.rs
++++ b/rust-modules/media/src/route/decision.rs
+@@ -39,7 +39,7 @@ pub use memory::{
+     on_decoded_frame, persist_subtitle_offset, refresh_track_subs, rematch_subtitle_with_names, repoint_parked_subtitle, send_parked_write_back,
+ };
+ pub use memory::{confirm_uri_audio_pick, confirm_uri_sidecar_pick, confirm_uri_subtitle_pick,
+-    remember_accepted_source_audio, remember_accepted_source_subtitle};
++    remember_accepted_source_audio, remember_accepted_source_subtitle, confirm_mp72_overlay_pick};
+ pub use memory::{choose_version, chosen_version};
+ use memory::settle_version;
+ #[cfg(any(test, feature = "test-support"))]
+@@ -16422,13 +16422,18 @@ impl SideReaderTarget {
+ /// the remux's own clock as it always was.
+ /// An independent read of the original Part in its own content clock. Unlike the
+ /// remux reader it never waits on the Feed's video anchor.
+-pub fn mp72_uri_subtitle_target(ps: &PlaybackSession) -> Option<SideReaderTarget> {
++pub fn mp72_uri_overlay_available(ps: &PlaybackSession) -> bool {
+     if ps.preview || ps.attempt_view().backend() != Some(crate::player::attempt_view::Backend::Uri)
+         || !ps.attempt_caps().dts_restored || is_transcoding(ps)
+         || !cur_client(ps).is_some_and(|c| c.link() == Some(plx_plex::plex::probe::Location::Local))
+         || !ps.cur_part.starts_with('/') || ps.sess.is_empty() {
+-        return None;
++        return false;
+     }
++    true
++}
++
++pub fn mp72_uri_subtitle_target(ps: &PlaybackSession) -> Option<SideReaderTarget> {
++    if !mp72_uri_overlay_available(ps) { return None; }
+     let (_, ordinal) = embedded_subtitle_drawn_by_app(ps)?;
+     Some(SideReaderTarget { sid: ps.cur_sid, part: ps.cur_part.clone(),
+         session: ps.sess.clone(), part_kbps: u32::try_from(ps.cur_transport_kbps).unwrap_or(0), ordinal })
+diff --git a/rust-modules/media/src/route/decision_memory.rs b/rust-modules/media/src/route/decision_memory.rs
+index 737193d..be7e63c 100644
+--- a/rust-modules/media/src/route/decision_memory.rs
++++ b/rust-modules/media/src/route/decision_memory.rs
+@@ -483,6 +483,26 @@ pub fn confirm_uri_subtitle_pick(ps: &mut PlaybackSession, ordinal: i32, stream_
+     }
+ }
+ 
++/// The original URI's native subtitle is already confirmed Off: only the app renderer changes.
++pub fn confirm_mp72_overlay_pick(ps: &mut PlaybackSession, ordinal: i32, sid: i64,
++    forced_lang: Option<&str>, memo: Option<SubtitleMemo>) {
++    if let Some(lang) = forced_lang {
++        // The common projection does not need a native subtitle command; preserve Forced only
++        // and its language for the subsequent audio reconfiguration.
++        let changed = ps.sub_mode != SubMode::ForcedOnly || ps.cur_sub_sid != sid
++            || ps.track_ctx.as_ref().is_none_or(|ctx| ctx.forced_lang != lang);
++        confirm_uri_subtitle_pick(ps, ordinal, sid, None, true);
++        ps.sub_mode = SubMode::ForcedOnly;
++        if let Some(ctx) = ps.track_ctx.as_mut() { ctx.forced_lang = lang.to_owned(); }
++        commit_in_place_route_projection(ps, false);
++        if let Some(memo) = memo.filter(|_| changed) {
++            remember_track_pick(ps, TrackPick::Subtitle(memo));
++        }
++    } else {
++        confirm_uri_subtitle_pick(ps, ordinal, sid, memo, true);
++    }
++}
++
+ /// A caption-delivering URI driver confirmed turning its embedded subtitle track off so the app
+ /// can draw an external PMS sidecar (`stream_id > 0`) via `player::sidecar`. Updates the route
+ /// projection, selection PUT, and show track memory without scheduling a Feed demux reload or a
+diff --git a/rust-modules/media/src/route/plan.rs b/rust-modules/media/src/route/plan.rs
+index 0d7601c..c414aee 100644
+--- a/rust-modules/media/src/route/plan.rs
++++ b/rust-modules/media/src/route/plan.rs
+@@ -2386,7 +2386,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
+                 && source_audio.as_ref().and_then(|(i, _, _)| usize::try_from(*i).ok())
+                     .and_then(|i| tracks.get(i)).is_some_and(mp72_prefer_feed_track);
+             if plx_plex::plex::identity::is_mp72() && !env.preview {
+-                crate::player::log(&format!("MP72 0.5 route: selected audio sid={} codec={} lang={} feed_available={} prefer_feed={}",
++                crate::player::log(&format!("MP72 0.6 route: selected audio sid={} codec={} lang={} feed_available={} prefer_feed={}",
+                     source_selection.audio_sid, source_audio.as_ref().map_or(acodec, |(_, c, _)| c.as_str()),
+                     source_audio_lang, env.backends.feed, prefer_feed));
+             }
+diff --git a/rust-modules/plex/src/plex/identity.rs b/rust-modules/plex/src/plex/identity.rs
+index 588c1db..52895b7 100644
+--- a/rust-modules/plex/src/plex/identity.rs
++++ b/rust-modules/plex/src/plex/identity.rs
+@@ -36,7 +36,7 @@
+ pub const PRODUCT: &str = "Plyn";
+ pub fn is_mp72() -> bool { plx_base::paths::app_id() == "com.beb.plxnative.mp7" }
+ pub fn display_product() -> &'static str { if is_mp72() { "MP72 Media" } else { PRODUCT } }
+-pub fn display_version() -> &'static str { if is_mp72() { "0.5" } else { version() } }
++pub fn display_version() -> &'static str { if is_mp72() { "0.6" } else { version() } }
+ 
+ /// The app version, handed in by the application: `plx_plex` cannot see `PLX_VERSION`, because a
+ /// `cargo:rustc-env` reaches one crate only and the rule that derives it (`rust-modules/build.rs`)
+diff --git a/rust-modules/src/app/diagnostics.rs b/rust-modules/src/app/diagnostics.rs
+index a13a19d..bbd0f01 100644
+--- a/rust-modules/src/app/diagnostics.rs
++++ b/rust-modules/src/app/diagnostics.rs
+@@ -138,6 +138,7 @@ pub(crate) struct Diagnostics {
+     /// into a RATE. `(video, audio, at)`; `at == 0` means there is no previous sample yet.
+     prev_fed: (i64, i64, u32),
+     history: SweepHistory,
++    sampled_attempt: Option<plx_playback_contract::AttemptId>,
+     /// Formatted only at the 2 Hz sampling boundary, never in the render loop, so the whole-string
+     /// glyph cache sees the same held values the ordinary rows do.
+     chart_values: [String; 3],
+@@ -172,6 +173,7 @@ impl Default for Diagnostics {
+         Self {
+             prev_fed: (0, 0, 0),
+             history: SweepHistory::new(),
++            sampled_attempt: None,
+             chart_values: [String::new(), String::new(), String::new()],
+             chart_key_w: Cell::new(0.0),
+             next_sample: 0,
+@@ -432,6 +434,11 @@ impl Diagnostics {
+         // "no frames" beside a position taken a moment later — a panel that tells a story that
+         // never happened is worse than no panel.
+         let d = plx_media::player::diag(ps, pa);
++        if self.sampled_attempt != d.attempt_id {
++            self.sampled_attempt = d.attempt_id;
++            self.prev_fed = (0, 0, 0);
++            self.history.reset_for(plx_media::route::playback_trace_generation());
++        }
+         let prev = self.prev_fed;
+         self.head = header(ps, &d, now, paused);
+         // ONE decision per sample, held with the rows it chose. Deciding this in `draw` instead
+@@ -443,17 +450,30 @@ impl Diagnostics {
+         self.columns = if idle {
+             [Vec::new(), Vec::new()]
+         } else {
+-            columns(ps, &d, prev, now, paused)
++            let mut rows = columns(ps, &d, prev, now, paused);
++            if d.backend.is_none() {
++                // A route may be prepared while its old picture is still visible. No active
++                // physical attempt means no transfer/Feed/controller measurement exists.
++                let [left, right] = &mut rows;
++                for field in left.iter_mut().skip(2).chain(right.iter_mut()) {
++                    *field = Field::new(field.key, "No active attempt");
++                }
++            }
++            rows
+         };
+         self.prev_fed = (d.fed_v, d.fed_a, now);
+-        self.history.record(
+-            plx_media::route::playback_trace_generation(),
+-            &d,
+-            plx_media::route::quality(),
+-            now,
+-        );
++        if d.backend.is_some() {
++            self.history.record(
++                plx_media::route::playback_trace_generation(),
++                &d,
++                plx_media::route::quality(),
++                now,
++            );
++        }
+         self.chart_values = if d.backend == Some(plx_media::player::attempt_view::Backend::Uri) {
+             ["Not measured".into(), "Not exposed by URI".into(), "Not exposed by URI".into()]
++        } else if d.backend.is_none() {
++            ["No active attempt".into(), "No active attempt".into(), "No active attempt".into()]
+         } else { chart_values(&self.history) };
+         // The caller owns presentation authority; update reports this sample edge.
+     }
+@@ -525,6 +545,10 @@ fn playback_line(ps: &plx_media::route::PlaybackSession, d: &plx_media::player::
+             why => format!("{s} — {why}"),
+         };
+     }
++    if matches!(plx_media::player::state(ps), S::Playing)
++        && d.observed.status != Some(S::Playing) {
++        return format!("{s} (not confirmed by active attempt)");
++    }
+     if paused == Some(true) {
+         // the frozen clock must DISARM while paused — a paused picture is not a stalled one
+         return plx_os::i18n::msg::browse_diagnostics_paused(s);
+@@ -742,6 +766,9 @@ fn pipeline_rows(ps: &plx_media::route::PlaybackSession, d: &plx_media::player::
+             audio.push_str(&format!(" · SID {}", selection.audio_sid));
+         }
+         audio.push_str(" (declared); eARC unmeasured");
++        if let Some(fact) = d.native_audio_track {
++            audio.push_str(&format!(" · native {}", mp72_track_fact(fact)));
++        }
+     }
+     #[cfg(feature = "play-feed")]
+     let rate_bad = if feed && d.load_a != 0 {
+@@ -784,7 +811,7 @@ fn pipeline_rows(ps: &plx_media::route::PlaybackSession, d: &plx_media::player::
+     audio.push_str(&speed);
+     v.push(
+         Field::new(plx_os::i18n::msg::browse_diagnostics_field_audio(), audio)
+-            .fault((d.load_a == 0 && d.load_v != 0) || speed_bad || rate_bad),
++            .fault((feed && d.load_a == 0 && d.load_v != 0) || speed_bad || rate_bad),
+     );
+     if !feed {
+         // Source/route declarations above are known. Feed and sink measurements are not.
+@@ -1123,6 +1150,13 @@ fn frames_str(d: &plx_media::player::Diag, now: u32, paused: Option<bool>) -> St
+ /// Build the fixed right-hand schema.  `inactive` is data: it says that a manual selection owns the
+ /// playback and no Auto estimate should be inferred from the empty cells.  Deleting those cells
+ /// made every mode a different panel and is the regression this shape prevents.
++fn mp72_track_fact(fact: plx_playback_contract::TrackFact) -> String {
++    match fact {
++        plx_playback_contract::TrackFact::Off => "Off confirmed".into(),
++        plx_playback_contract::TrackFact::Selected(sid) => format!("SID {sid} confirmed"),
++    }
++}
++
+ fn model_rows(ps: &plx_media::route::PlaybackSession, d: &plx_media::player::Diag) -> Vec<Field> {
+     let mut v = Vec::with_capacity(RIGHT_ROWS);
+     if d.backend == Some(plx_media::player::attempt_view::Backend::Uri) {
+@@ -1134,8 +1168,12 @@ fn model_rows(ps: &plx_media::route::PlaybackSession, d: &plx_media::player::Dia
+             "Not exposed by URI".into(), "Not measured".into(), "Not exposed by URI".into(),
+             "Not assessed".into(),
+             selection.map_or_else(|| unknown.into(), |s| format!("Audio SID {}", s.audio_sid)),
+-            selection.map_or_else(|| unknown.into(), |s| format!("Subtitle SID {}", s.subtitle_sid)),
+-            ps.pms_decline().map_or_else(|| "No Feed telemetry".into(), |why| format!("{why:?}")),
++            selection.map_or_else(|| unknown.into(), |s| {
++                let native = d.native_subtitle_track.map_or_else(|| "unconfirmed".into(), mp72_track_fact);
++                format!("Subtitle SID {} · native {native}", s.subtitle_sid)
++            }),
++            d.attempt_id.map_or_else(|| "No Feed telemetry".into(), |id|
++                format!("Attempt {}:{} · no Feed telemetry", id.owner(), id.generation())),
+         ];
+         for (label, value) in [
+             plx_os::i18n::msg::browse_diagnostics_field_mode(),
+diff --git a/rust-modules/src/app/playback.rs b/rust-modules/src/app/playback.rs
+index 799b1ce..e3b829f 100644
+--- a/rust-modules/src/app/playback.rs
++++ b/rust-modules/src/app/playback.rs
+@@ -1013,10 +1013,15 @@ pub(crate) fn commit_track(
+     commit: plx_appkit::track_menu::TrackCommit,
+ ) -> bool {
+     use plx_appkit::track_menu::TrackCommit;
++    if plx_media::route::play_pending()
++        && matches!(&commit, TrackCommit::Audio { .. } | TrackCommit::Subtitle { .. }
++            | TrackCommit::SubtitleForcedOnly { .. }) { return false; }
+     plx_media::route::refresh_track_subs(ps, meta.view());
+     match commit {
+         TrackCommit::Audio { carried, memo } => {
+             if ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri) {
++                if plx_media::route::hbr_v3_native_reopen(ps)
++                    && pa.mp72_uri_audio_already_selected(ps, carried.sid) { return true; }
+                 // Reopen the native source rather than switching HBR decoder modes in place.
+                 // Keep the current position and paused state via the existing reconfigure door.
+                 if plx_media::route::hbr_v3_native_reopen(ps)
+@@ -1030,9 +1035,8 @@ pub(crate) fn commit_track(
+                 }
+                 return true;
+             }
+-            if plx_media::route::hbr_v3_retry_audio_from_feed(ps, &carried)
+-                && reconfigure_uri_audio(ps, pa, meta, carried.sid, memo.clone()) {
+-                return true;
++            if plx_media::route::hbr_v3_retry_audio_from_feed(ps, &carried) {
++                return reconfigure_uri_audio(ps, pa, meta, carried.sid, memo);
+             }
+             return pa.commit_audio_track(ps, carried, memo);
+         }
+@@ -1052,6 +1056,10 @@ pub(crate) fn commit_track(
+         // (`route::commit_subtitle_and_sidecar`): the sidecar policy lives beside the track memory's.
+         TrackCommit::Subtitle { render_ordinal, stream_id, sidecar_key, sidecar_codec, memo } => {
+             if ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri) {
++                if sidecar_key.is_none() && meta.view().playing().is_some_and(|item|
++                    pa.commit_mp72_overlay_track(ps, &item.subs, render_ordinal, stream_id, None, memo.clone())) {
++                    return true;
++                }
+                 if (plx_media::route::hbr_v3_native_reopen(ps)
+                     && plx_media::route::cur_sub_sid(ps) != stream_id)
+                     || uri_subtitle_needs_sync(ps, pa, render_ordinal, stream_id, sidecar_key.as_deref())
+@@ -1073,9 +1081,12 @@ pub(crate) fn commit_track(
+                 let memo = changed.then(||
+                     plx_plex::plex::session::prefs::SubtitleMemo::ForcedOnly {
+                         lang: lang.clone() });
+-                let _ = reconfigure_uri_subtitle(ps, pa, meta, stream_id,
++                if meta.view().playing().is_some_and(|item|
++                    pa.commit_mp72_overlay_track(ps, &item.subs, render_ordinal, stream_id, Some(&lang), memo.clone())) {
++                    return true;
++                }
++                return reconfigure_uri_subtitle(ps, pa, meta, stream_id,
+                     plx_media::route::SubMode::ForcedOnly, Some(lang), memo);
+-                return true;
+             }
+             pa.commit_forced_only_track(ps, render_ordinal, stream_id, &lang, changed);
+         }
+@@ -1146,6 +1157,7 @@ pub(crate) fn commit_track_pair(
+     subtitle: Option<plx_appkit::track_menu::TrackCommit>,
+ ) -> bool {
+     use plx_appkit::track_menu::TrackCommit;
++    if plx_media::route::play_pending() { return false; }
+     if ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri) {
+         if let (
+             Some(TrackCommit::Audio { carried, memo: a_memo }),
+@@ -1158,6 +1170,11 @@ pub(crate) fn commit_track_pair(
+             }),
+         ) = (audio.as_ref(), subtitle.as_ref())
+         {
++            if pa.mp72_uri_audio_already_selected(ps, carried.sid)
++                && sidecar_key.is_none() && meta.view().playing().is_some_and(|item|
++                    pa.commit_mp72_overlay_track(ps, &item.subs, *render_ordinal, *stream_id, None, s_memo.clone())) {
++                return true;
++            }
+             let audio_needs_sync = pa.uri_maps_track(
+                 ps,
+                 plx_playback_contract::TrackKind::Audio,
