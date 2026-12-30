@@ -746,6 +746,16 @@ jobs:
           echo "11528f3eb0dab82c3044d1d6bcf20a91ee3e2c496f6904440d84ec8f587fc72c  $RUNNER_TEMP/truehd/logo.jpg" | sha256sum -c -
           git apply --check "$RUNNER_TEMP/truehd/v5.patch"
           git apply "$RUNNER_TEMP/truehd/v5.patch"
+          # V5 production subtitle reader needs the existing store reset wrapper.
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          p = Path("rust-modules/media/src/player/ass_source.rs")
+          s = p.read_text()
+          old = '#[cfg(any(test, feature = "test-support"))]\npub fn reset() {\n    store().reset();\n}'
+          new = 'pub fn reset() {\n    store().reset();\n}'
+          assert s.count(old) == 1, "Unexpected subtitle reset wrapper"
+          p.write_text(s.replace(old, new))
+          PYCODE
           # The approved artwork, letterboxed without alteration to the design.
           sudo apt-get update -qq
           sudo apt-get install -y -qq python3-pil
