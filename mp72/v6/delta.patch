@@ -1,0 +1,1655 @@
+diff --git a/ci/flavor.py b/ci/flavor.py
+index 077109f..8c25c60 100755
+--- a/ci/flavor.py
++++ b/ci/flavor.py
+@@ -109,7 +109,7 @@ def appinfo_for(flavor: str, nightly_date: "str | None" = None) -> dict:
+     # title is a product decision ("Plyn Nightly", capitalised) rather than the bare lowercase
+     # suffix debug uses, so it is spelled out rather than titlecased generically.
+     suffix = "Nightly" if flavor == "nightly" else "MP7"
+-    a["title"] = "MP7 Media" if flavor == "debug" else f"{a['title']} {suffix}"
++    a["title"] = "MP72 Media" if flavor == "debug" else f"{a['title']} {suffix}"
+     # NIGHTLY ONLY: the package version itself moves — to the next minor (or next patch, on a
+     # maintenance line) with the CUT DATE as its patch (`version_rule.nightly_package_triplet`),
+     # e.g. `0.7.20260919`. Two properties are wanted and both come from that. It is ahead of
+diff --git a/ipkroot/ctl/control b/ipkroot/ctl/control
+index 6a216b8..b903b45 100644
+--- a/ipkroot/ctl/control
++++ b/ipkroot/ctl/control
+@@ -1,5 +1,5 @@
+ Package: com.beb.plxnative
+-Version: 0.11.0
++Version: 0.11.1
+ Section: misc
+ Priority: optional
+ Architecture: arm
+diff --git a/pkg/appinfo.json b/pkg/appinfo.json
+index c8ef71a..f981d85 100644
+--- a/pkg/appinfo.json
++++ b/pkg/appinfo.json
+@@ -1,6 +1,6 @@
+ {
+   "id": "com.beb.plxnative",
+-  "version": "0.11.0",
++  "version": "0.11.1",
+   "vendor": "beb",
+   "type": "native",
+   "main": "plxnative",
+diff --git a/rust-modules/Cargo.lock b/rust-modules/Cargo.lock
+index 075c757..0171f2d 100644
+--- a/rust-modules/Cargo.lock
++++ b/rust-modules/Cargo.lock
+@@ -1077,7 +1077,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "plxnative-modules"
+-version = "0.11.0"
++version = "0.11.1"
+ dependencies = [
+  "image",
+  "libc",
+diff --git a/rust-modules/Cargo.toml b/rust-modules/Cargo.toml
+index 462548f..9b3dc11 100644
+--- a/rust-modules/Cargo.toml
++++ b/rust-modules/Cargo.toml
+@@ -44,7 +44,7 @@ name = "plxnative-modules"
+ # rather than equal to it: build.rs publishes `PLX_VERSION`, which is this number exactly for a
+ # RELEASE build and the next minor plus `-dev` for every other build, so a working tree does not
+ # report itself as the last published release.
+-version = "0.11.0"
++version = "0.11.1"
+ edition = "2021"
+ # The crate is linked into the C app as a staticlib (see [lib] below) and is never published to
+ # crates.io, so these are not for a registry — they are so `cargo metadata` and any SBOM tool agree
+diff --git a/rust-modules/appkit/src/hud_format/compile.rs b/rust-modules/appkit/src/hud_format/compile.rs
+index 78676eb..70371c6 100644
+--- a/rust-modules/appkit/src/hud_format/compile.rs
++++ b/rust-modules/appkit/src/hud_format/compile.rs
+@@ -2476,7 +2476,9 @@ impl<'e, 'p> Env<'e, 'p> {
+         };
+         let (watch_intro, skip_intro) = pair(&self.labels.skip_intro, &self.labels.watch_intro);
+         let (watch_credits, skip_credits) = pair(&self.labels.skip_credits, &self.labels.watch_credits);
+-        let skip = [single(&self.labels.skip_intro), single(&self.labels.skip_credits), skip_intro, skip_credits];
++        let long_intro = single(&self.labels.skip_intro);
++        let cinema = single(&"Alle Trailer überspringen".to_string());
++        let skip = [if plx_base::paths::app_id() == "com.beb.plxnative.mp7" && cinema.w > long_intro.w { cinema } else { long_intro }, single(&self.labels.skip_credits), skip_intro, skip_credits];
+         let watch = [Rect::default(), Rect::default(), watch_intro, watch_credits];
+         let row = match (floor, align) {
+             (Some(f), "start") => Rect::new(union.x, union.y, f, union.h),
+diff --git a/rust-modules/appkit/src/player_hud/state.rs b/rust-modules/appkit/src/player_hud/state.rs
+index 713c16b..5845292 100644
+--- a/rust-modules/appkit/src/player_hud/state.rs
++++ b/rust-modules/appkit/src/player_hud/state.rs
+@@ -38,6 +38,7 @@ pub struct Controls {
+ impl Controls {
+     pub const NONE: Self = Self { previous: false, next: false };
+     pub fn now(ps: &plx_media::route::PlaybackSession, room: RoomAllows) -> Self {
++        if room.queue && plx_media::route::mp72_cinema_request(ps).is_some() { return Self { previous: false, next: true }; }
+         if !room.queue || plx_media::route::cur_kind(ps) != "episode" { return Self::NONE; }
+         let (previous, next) = plx_media::route::queue_neighbors(ps);
+         Self::for_item(true, previous, next)
+@@ -181,6 +182,7 @@ impl ControlSlot {
+     pub fn marker(self) -> Option<plx_data::metadata::Marker> {
+         match self {
+             ControlSlot::Discs(_) => None,
++            ControlSlot::Skip(pr) if pr.action == crate::skip_pill::SkipAction::SkipCinema => None,
+             ControlSlot::Skip(pr) => Some(pr.marker),
+             ControlSlot::UpNext(m) | ControlSlot::AutomaticUpNext(m) => Some(m),
+         }
+@@ -246,6 +248,9 @@ pub fn slot(ps: &plx_media::route::PlaybackSession, meta: plx_data::metadata::Me
+ 
+ pub fn slot_with_preferences(ps: &plx_media::route::PlaybackSession, meta: plx_data::metadata::MetadataView<'_>,
+     prefs: crate::skip_policy::MarkerPrefsView, room: RoomAllows) -> ControlSlot {
++    if room.queue && room.skip && plx_media::route::mp72_cinema_request(ps).is_some() {
++        return ControlSlot::Skip(crate::skip_pill::cinema_prompt());
++    }
+     let has_next = room.queue && plx_media::route::up_next(ps).is_some();
+     let mode = plx_media::route::next_episode_mode();
+     // The data layer does not read the player: the playhead is sampled here, once, and handed in.
+diff --git a/rust-modules/appkit/src/skip_pill.rs b/rust-modules/appkit/src/skip_pill.rs
+index d5c8594..589bde5 100644
+--- a/rust-modules/appkit/src/skip_pill.rs
++++ b/rust-modules/appkit/src/skip_pill.rs
+@@ -32,6 +32,7 @@ pub enum SkipAction {
+     Seek(i64),
+     /// the item is finished — hand off to the end-of-playback path (next episode, or leave)
+     Finish,
++    SkipCinema,
+ }
+ 
+ /// The offer the button is currently making. Carries the marker's TYPED kind, not its label:
+@@ -51,6 +52,7 @@ impl Prompt {
+     /// The FILLED button's copy — the action the prompt performs (a press now, or the clock at its
+     /// end): Skip intro / Skip credits, for the manual pill and the Automatic prompt alike.
+     pub fn label(&self) -> &'static str {
++        if self.action == SkipAction::SkipCinema { return "Alle Trailer überspringen"; }
+         match self.kind {
+             MarkerKind::Intro => plx_os::i18n::msg::widgets_skip_intro(),
+             MarkerKind::Credits => plx_os::i18n::msg::widgets_skip_credits(),
+@@ -74,6 +76,11 @@ impl Prompt {
+ /// Markers belong to the PLAYING leaf (`metadata::playing()`), never to `metadata::current()`:
+ /// during a show-page episode play `current()` is the SHOW, and offering episode 1's intro timing
+ /// during episode 5 is the same identity bug the track store exists to prevent.
++pub fn cinema_prompt() -> Prompt {
++    Prompt { marker: metadata::Marker { kind: MarkerKind::Intro, start_ms: -1, end_ms: -1, final_seg: false },
++        kind: MarkerKind::Intro, action: SkipAction::SkipCinema, automatic: false }
++}
++
+ pub fn prompt_for(m: metadata::Marker) -> Prompt {
+     Prompt {
+         marker: m,
+diff --git a/rust-modules/data/src/browse/mod.rs b/rust-modules/data/src/browse/mod.rs
+index ae3a312..ee36b5d 100644
+--- a/rust-modules/data/src/browse/mod.rs
++++ b/rust-modules/data/src/browse/mod.rs
+@@ -4063,11 +4063,86 @@ fn genre_entry(directory: &plx_plex::plex::LibrarySection) -> Option<GenreEntry>
+ /// longer offers it.
+ fn restorable(sorts: &[SortEntry], key: &str, kind: SecKind, primary: bool) -> Option<SortEntry> {
+     sorts.iter().find(|sort| sort.key == key).cloned().or_else(|| {
+-        (primary && key == PLAYS_SORT_KEY && kind_offers_plays_sort(kind))
+-            .then(|| plays_sort_entry(String::new()))
++        if primary && kind == SecKind::Movie && key == MP72_QUALITY_KEY {
++            Some(mp72_quality_entry())
++        } else {
++            (primary && key == PLAYS_SORT_KEY && kind_offers_plays_sort(kind))
++                .then(|| plays_sort_entry(String::new()))
++        }
+     })
+ }
+ 
++pub const MP72_QUALITY_KEY: &str = "mp72Quality";
++fn mp72_quality_entry() -> SortEntry {
++    SortEntry { key: MP72_QUALITY_KEY.into(), desc_key: String::new(), title: "Qualität".into(), default_desc: true }
++}
++
++/// Sort over the whole selected library, not independently over visible pages.
++/// A bounded single-entry snapshot amortizes full read-only metadata scans.
++fn mp72_quality_page(client: &plx_plex::plex::Client, sid: ServerId, query: &SectionQuery<'_>)
++    -> Option<(Vec<PmsMovie>, i64)> {
++    use std::sync::Mutex;
++    type Cache = (plx_plex::plex::ClientKey, ServerId, i64, Vec<(String, String)>,
++        std::time::Instant, Vec<PmsMovie>);
++    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
++    let key = plx_plex::plex::ClientKey::of(client);
++    let desc = query.sort.ends_with(":desc");
++    let page = |rows: &[PmsMovie]| {
++        let start = usize::try_from(query.start.max(0)).unwrap_or(usize::MAX);
++        let size = usize::try_from(query.size.max(0)).unwrap_or(0);
++        let page = if desc { rows.iter().skip(start).take(size).cloned().collect() }
++            else { rows.iter().rev().skip(start).take(size).cloned().collect() };
++        (page, rows.len() as i64)
++    };
++    let mut cache = CACHE.lock().ok()?;
++    if query.start != 0 {
++        if let Some((ck, cs, section, filters, stamp, rows)) = cache.as_ref() {
++            if *ck == key && *cs == sid && *section == query.section_key
++                && filters.as_slice() == query.filters && stamp.elapsed().as_secs() < 600 {
++                return Some(page(rows));
++            }
++        }
++    }
++    let mut rows = Vec::new();
++    let mut start = 0;
++    loop {
++        let result = client.section_items_query(&SectionQuery {
++            sort: "titleSort:asc", start, size: 96, include_meta: false, ..*query
++        })?;
++        let n = result.metadata.len();
++        if n == 0 { break; }
++        let keys: Vec<&str> = result.metadata.iter().map(|m| m.rating_key.as_str()).collect();
++        let mut detailed = std::collections::HashMap::new();
++        for chunk in keys.chunks(48) {
++            if let Some(details) = client.mp72_quality_many(chunk) {
++                for detail in details.metadata { detailed.insert(detail.rating_key.clone(), detail); }
++            }
++        }
++        for item in &result.metadata {
++            let has_audio = |m: &plx_plex::plex::Metadata| !m.media.is_empty()
++                && m.media.iter().all(|v| v.part.first().is_some_and(|p| p.stream.iter().any(|s| s.stream_type == 2)));
++            let fallback = if detailed.get(&item.rating_key).is_none_or(|m| !has_audio(m)) && !has_audio(item) {
++                client.metadata_background(&item.rating_key)
++            } else { None };
++            let detail = fallback.as_ref().filter(|m| has_audio(m))
++                .or_else(|| detailed.get(&item.rating_key).filter(|m| has_audio(m)))
++                .unwrap_or(item);
++            let mut row = parse_item(item, sid);
++            let quality = crate::pms::mp72_quality(detail);
++            crate::pms::mp72_quality_projection(detail, &mut row);
++            rows.push((quality, row));
++        }
++        start += n as i64;
++        if start >= result.total_size && result.total_size > 0 { break; }
++        if result.total_size <= 0 && n < 96 { break; }
++    }
++    rows.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.title.cmp(&y.title)).then_with(|| x.rk.cmp(&y.rk)));
++    let rows: Vec<_> = rows.into_iter().map(|(_, row)| row).collect();
++    let result = page(&rows);
++    *cache = Some((key, sid, query.section_key, query.filters.to_vec(), std::time::Instant::now(), rows));
++    Some(result)
++}
++
+ fn fetch_listing_page(
+     client: &plx_plex::plex::Client,
+     sid: ServerId,
+@@ -4075,6 +4150,13 @@ fn fetch_listing_page(
+     confirm_sort: bool,
+     restore: Option<&Restore>,
+ ) -> ListingPage {
++    if query.sort.split(':').next() == Some(MP72_QUALITY_KEY) {
++        return match mp72_quality_page(client, sid, query) {
++            Some((items, total)) => ListingPage { items, total, sorts: None, restored: None,
++                genres: None, genre: None, resolved: Resolved::default() },
++            None => ListingPage::failed(),
++        };
++    }
+     let discovery = query.include_meta && query.sort.is_empty();
+     // **A remembered genre (#441) is checked BEFORE the first page is asked for**, because it is
+     // a filter of that very page and the listing must open filtered, not flash unfiltered. The
+@@ -4157,14 +4239,20 @@ fn fetch_listing_page(
+         if let Some((entry, desc, key)) = order {
+             let sort = entry.query(desc);
+             let sorted = SectionQuery { sort: &sort, include_meta: false, ..base };
+-            match client.section_items_query(&sorted) {
++            if entry.key == MP72_QUALITY_KEY {
++                if let Some((items, total)) = mp72_quality_page(client, sid, &sorted) {
++                    return ListingPage { items, total, sorts, restored: key.map(|key| (key, desc)),
++                        genres, genre, resolved };
++                }
++                resolved.sort = false;
++            } else { match client.section_items_query(&sorted) {
+                 Some(sorted_container) => {
+                     container = sorted_container;
+                     restored = key.map(|key| (key, desc));
+                 }
+                 None if confirm_sort => return ListingPage::failed(),
+                 None => resolved.sort = false,
+-            }
++            }}
+         }
+     }
+     let total = if container.total_size > 0 || container.metadata.is_empty() { container.total_size }
+@@ -4428,6 +4516,9 @@ fn with_plays_sort(mut sorts: Vec<SortEntry>, kind: SecKind) -> Vec<SortEntry> {
+     if kind_offers_plays_sort(kind) && !sorts.iter().any(|sort| sort.key == PLAYS_SORT_KEY) {
+         sorts.push(plays_sort_entry(plx_os::i18n::msg::browse_library_plays().into()));
+     }
++    if plx_base::paths::app_id() == "com.beb.plxnative.mp7" && kind == SecKind::Movie && !sorts.iter().any(|sort| sort.key == MP72_QUALITY_KEY) {
++        sorts.push(mp72_quality_entry());
++    }
+     sorts
+ }
+ 
+diff --git a/rust-modules/data/src/metadata.rs b/rust-modules/data/src/metadata.rs
+index e207424..bd0472e 100644
+--- a/rust-modules/data/src/metadata.rs
++++ b/rust-modules/data/src/metadata.rs
+@@ -1231,11 +1231,12 @@ impl ExtraContext {
+ 
+ /// The trailer's request context: see [`ExtraContext::key`].
+ pub const TRAILER_CONTEXT: &str = ExtraContext::Trailer.key();
++pub const MP72_CINEMA_CONTEXT: &str = "MP72 Kinotrailer";
+ /// Non-trailer extras. Same queue rule as a trailer: omit `continuous` so EOS cannot Up-Next.
+ pub const EXTRA_CONTEXT: &str = ExtraContext::Extra.key();
+ 
+ pub fn context_omits_queue_continuous(ctx: &str) -> bool {
+-    ExtraContext::of(ctx).is_some()
++    ctx == MP72_CINEMA_CONTEXT || ExtraContext::of(ctx).is_some()
+ }
+ 
+ /// The HUD context line for a request context: an extra's kind in the UI language, and any other
+@@ -3863,6 +3864,9 @@ fn playable_trailer_meta(x: &plx_plex::plex::Metadata) -> bool {
+ /// Picker winner: a playable trailer, preferring `primaryExtraKey`, else first in server order.
+ /// A primary that names a non-trailer (or a trailer with no Part) is ignored.
+ fn pick_trailer(rows: &[plx_plex::plex::Metadata], primary: &str) -> Option<Extra> {
++    if let Some((clip, _)) = crate::pms::mp72_cinema_trailer(rows) {
++        return Some(clip);
++    }
+     let playable: Vec<&plx_plex::plex::Metadata> =
+         rows.iter().filter(|x| playable_trailer_meta(x)).collect();
+     // Prefer a proven German audio stream; titles alone are not language evidence.
+@@ -3881,8 +3885,8 @@ fn pick_trailer(rows: &[plx_plex::plex::Metadata], primary: &str) -> Option<Extr
+         }
+     }
+     german_best.map(|(x, _)| x)
+-        .or_else(|| playable.iter().copied().find(|x| extra_matches_primary(x, primary)))
+-        .or_else(|| playable.first().copied())
++        .or_else(|| playable.iter().rev().copied().max_by_key(|x| x.media.first().map_or((0, 0, 0, false), |m|
++            (m.height, m.width, m.bitrate, extra_matches_primary(x, primary)))))
+         .map(convert_extra)
+ }
+ 
+@@ -3967,9 +3971,7 @@ fn project_extras(
+         return;
+     };
+     if let Some(slot) = d.extras.iter_mut().find(|e| e.rk == winner.rk) {
+-        if !slot.playable() {
+-            *slot = winner.clone();
+-        }
++        *slot = winner.clone();
+     } else {
+         // The winner is one of `rows`, so it is normally on the shelf already. Only a row the
+         // shelf filters out (an empty key) can be missing, and `trailer_rk` must still name a
+@@ -7032,6 +7034,14 @@ mod trailer_tests {
+         assert_eq!(e.rk, "9");
+     }
+ 
++    #[test]
++    fn mp72_trailer_projection_prefers_highest_german_version() {
++        let row: plx_plex::plex::Metadata = serde_json::from_str(r#"{"ratingKey":"9","subtype":"trailer","Media":[
++            {"id":1,"videoResolution":"720","Part":[{"key":"/low","Stream":[{"streamType":2,"languageCode":"deu"}]}]},
++            {"id":2,"videoResolution":"1080","Part":[{"key":"/high","Stream":[{"streamType":2,"languageCode":"deu"}]}]}]}"#).unwrap();
++        assert_eq!(pick_trailer(&[row], "").unwrap().part, "/high");
++    }
++
+     #[test]
+     fn hbr_v3_trailer_prefers_proven_german_then_resolution() {
+         let english = extra(r#"{"type":"clip","ratingKey":"1","subtype":"trailer","Media":[{"width":3840,"height":2160,"Part":[{"key":"/1","Stream":[{"streamType":2,"languageCode":"eng"}]}]}]}"#);
+diff --git a/rust-modules/data/src/pms.rs b/rust-modules/data/src/pms.rs
+index 8e7f74d..db29fb6 100644
+--- a/rust-modules/data/src/pms.rs
++++ b/rust-modules/data/src/pms.rs
+@@ -239,37 +239,179 @@ pub struct SortInfo {
+     pub technical_audio: String,
+ }
+ 
++/// Rank the best German main audio track. Unknown languages never borrow
++/// the quality of an English track. Channels precede object and lossless flags.
++fn mp72_german_stream(s: &plx_plex::plex::Stream) -> bool {
++    let code = s.language_code.to_ascii_lowercase();
++    let tag = s.language_tag.to_ascii_lowercase();
++    let lang = s.language.to_ascii_lowercase();
++    let name = format!("{} {}", s.title, s.display_title).to_ascii_lowercase();
++    s.stream_type == 2 && s.audio_description == 0
++        && !name.contains("commentary") && !name.contains("kommentar")
++        && (matches!(code.as_str(), "de" | "deu" | "ger")
++            || tag == "de" || tag.starts_with("de-")
++            || matches!(lang.as_str(), "deutsch" | "german"))
++}
++
++fn mp72_audio(s: &plx_plex::plex::Stream) -> crate::metadata::Stream {
++    crate::metadata::Stream { codec: s.codec.clone(), profile: s.profile.clone(),
++        channels: s.channels, title: format!("{} {}", s.title, s.display_title),
++        bitrate: s.bitrate, ..Default::default() }
++}
++
++fn mp72_audio_rank(s: &plx_plex::plex::Stream) -> (i64, bool, bool, i64, i64) {
++    let audio = mp72_audio(s);
++    let codec = audio.codec.to_ascii_lowercase();
++    let lossless = matches!(codec.as_str(), "truehd" | "mlp" | "flac" | "pcm") || audio.is_dts_hd_ma();
++    // Distinct codec rank before bitrate keeps identically labelled formats together.
++    let family = if audio.has_dts_x() { 9 }
++        else if matches!(codec.as_str(), "truehd" | "mlp") { 8 }
++        else if audio.is_dts_hd_ma() { 7 }
++        else if lossless { 6 }
++        else if audio.has_dts_extension() { 5 }
++        else if codec == "eac3" { 4 }
++        else if matches!(codec.as_str(), "dts" | "dca") { 3 }
++        else if codec == "ac3" { 2 } else { 1 };
++    (s.channels.max(0), audio.has_atmos() || audio.has_dts_x(), lossless, family, s.bitrate.max(0))
++}
++
++fn mp72_best_german(media: &plx_plex::plex::Media) -> Option<&plx_plex::plex::Stream> {
++    media.part.first()?.stream.iter().filter(|s| mp72_german_stream(s)).max_by_key(|s| mp72_audio_rank(s))
++}
++
++fn mp72_resolution(media: &plx_plex::plex::Media) -> i64 {
++    match media.video_resolution.to_ascii_lowercase().as_str() {
++        "8k" => 4320, "4k" | "2160" => 2160, "1080" => 1080, "720" => 720,
++        "576" => 576, "480" | "sd" => 480,
++        _ if media.width >= 3800 => 2160, _ if media.width >= 1900 => 1080,
++        _ if media.width >= 1260 => 720, _ => media.height.max(0),
++    }
++}
++pub(crate) type Mp72Quality = (i64, bool, (i64, bool, bool, i64, i64), i64);
++fn mp72_media_quality(media: &plx_plex::plex::Media) -> Mp72Quality {
++    let german = mp72_best_german(media);
++    (mp72_resolution(media), german.is_some(), german.map(mp72_audio_rank).unwrap_or_default(), media.bitrate.max(0))
++}
++pub(crate) fn mp72_quality(it: &plx_plex::plex::Metadata) -> Mp72Quality {
++    it.media.iter().map(mp72_media_quality).max().unwrap_or_default()
++}
++
+ fn mp7_technical_audio(media: &plx_plex::plex::Media) -> String {
+-    // Default Media's declared audio, not the receiver's current signal.
+-    let stream = media.part.first().and_then(|part| {
+-        part.stream.iter().filter(|s| s.stream_type == 2 && s.selected != 0).next()
+-            .or_else(|| part.stream.iter().find(|s| s.stream_type == 2 && s.is_default != 0))
+-            .or_else(|| part.stream.iter().find(|s| s.stream_type == 2))
+-    });
+-    let audio = crate::metadata::Stream {
+-        codec: stream.map_or_else(|| media.audio_codec.clone(), |s| s.codec.clone()),
+-        profile: stream.map_or_else(String::new, |s| s.profile.clone()),
+-        channels: stream.map_or(media.audio_channels, |s| s.channels),
+-        ..Default::default()
+-    };
++    let Some(stream) = mp72_best_german(media) else { return String::new() };
++    let audio = mp72_audio(stream);
+     let codec = audio.codec.to_ascii_lowercase();
+     let name = if audio.has_dts_x() { "DTS:X" }
+         else if audio.is_dts_hd_ma() { "DTS-HD MA" }
+         else if audio.has_dts_extension() { "DTS-HD" }
+         else if matches!(codec.as_str(), "truehd" | "mlp") {
+             if audio.has_atmos() { "TrueHD Atmos" } else { "TrueHD" }
+-        } else if audio.has_atmos() { "Atmos" }
++        } else if audio.has_atmos() { "DD+ Atmos" }
+         else if matches!(codec.as_str(), "dts" | "dca") { "DTS" }
+-        else if codec == "ac3" { "DD" } else if codec == "eac3" { "DD+" } else { "" };
++        else if codec == "ac3" { "DD" } else if codec == "eac3" { "DD+" } else { codec.as_str() };
+     let ch = match audio.channels { 2 => "2.0", 6 => "5.1", 8 => "7.1", _ => "" };
+     let sdh = if media.part.first().is_some_and(|p| p.stream.iter().any(|s| s.stream_type == 3 && s.hearing_impaired != 0)) { "SDH" } else { "" };
+     [name, ch, sdh].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+ }
+ 
++/// Local app preference; the server's cinema settings and library are untouched.
++static MP72_CINEMA: std::sync::OnceLock<std::sync::atomic::AtomicU8> = std::sync::OnceLock::new();
++fn mp72_cinema_paths() -> Vec<std::path::PathBuf> {
++    // Reuse the app's established durable per-install session locations, never its credentials.
++    plx_base::paths::session_candidates().into_iter().filter_map(|path| {
++        let name = path.file_name()?.to_str()?.replace("auth.json", "mp72-cinema-count");
++        Some(path.with_file_name(name))
++    }).collect()
++}
++fn mp72_cinema_pref() -> &'static std::sync::atomic::AtomicU8 {
++    MP72_CINEMA.get_or_init(|| std::sync::atomic::AtomicU8::new(
++        mp72_cinema_paths().iter().find_map(|path| std::fs::read_to_string(path).ok()
++            .and_then(|s| s.trim().parse::<u8>().ok()).filter(|v| *v <= 5)).unwrap_or(5)))
++}
++pub fn mp72_cinema_count() -> u8 {
++    mp72_cinema_pref().load(std::sync::atomic::Ordering::Acquire)
++}
++pub fn mp72_next_cinema_count() {
++    let n = (mp72_cinema_count() + 1) % 6;
++    mp72_cinema_pref().store(n, std::sync::atomic::Ordering::Release);
++    use std::io::Write;
++    for path in mp72_cinema_paths() {
++        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
++        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
++            let written = f.write_all(n.to_string().as_bytes()).and_then(|_| f.sync_all()).is_ok();
++            drop(f);
++            if written && std::fs::rename(&tmp, &path).is_ok() { return; }
++            let _ = std::fs::remove_file(tmp);
++        }
++    }
++    plx_base::eventlog::log("mp72: cinema preference not saved");
++}
++
++/// Require a verified German default (or a sole German audio track) for cinema clips.
++pub fn mp72_cinema_trailer(rows: &[plx_plex::plex::Metadata])
++    -> Option<(crate::metadata::Extra, Option<plx_plex::plex::MediaId>)> {
++    let mut best = None;
++    for x in rows.iter().filter(|x| (x.subtype == "trailer" || x.extra_type == 1) && !x.rating_key.is_empty()) {
++        for (index, m) in x.media.iter().enumerate() {
++            if index != 0 && m.id.0 == 0 { continue; }
++            let Some(p) = m.part.first().filter(|p| !p.key.is_empty()) else { continue };
++            let audio: Vec<_> = p.stream.iter().filter(|s| s.stream_type == 2).collect();
++            let german = !audio.is_empty() && audio.iter().all(|s| mp72_german_stream(s));
++            // Never play a guessed German trailer. Multi-language clips are excluded until
++            // the actual native track for the extra can be selected independently of the film.
++            if !german { continue; }
++            let rank = (mp72_resolution(m), m.bitrate);
++            if best.as_ref().is_some_and(|(previous, _, _)| *previous >= rank) { continue; }
++            let clip = crate::metadata::Extra { rk: x.rating_key.clone(), title: x.title.clone(),
++                subtype: x.subtype.clone(), extra_type: x.extra_type, part: p.key.clone(),
++                vcodec: m.video_codec.clone(), acodec: m.audio_codec.clone(), dur_ms: x.duration,
++                bitrate: m.bitrate, thumb: x.thumb.clone() };
++            best = Some((rank, clip, (m.id.0 != 0).then_some(m.id)));
++        }
++    }
++    best.map(|(_, clip, version)| (clip, version))
++}
++
++#[test]
++#[cfg(test)]
++fn mp72_cinema_requires_proven_german_audio() {
++    let rows: Vec<plx_plex::plex::Metadata> = serde_json::from_str(r#"[{"ratingKey":"1","subtype":"trailer","Media":[{"videoResolution":"4k","Part":[{"key":"/en","Stream":[{"streamType":2,"languageCode":"eng"}]}]}]},{"ratingKey":"2","subtype":"trailer","Media":[{"videoResolution":"1080","Part":[{"key":"/de","Stream":[{"streamType":2,"languageCode":"deu"}]}]}]}]"#).unwrap();
++    assert_eq!(mp72_cinema_trailer(&rows).unwrap().0.rk, "2");
++    assert!(mp72_cinema_trailer(&rows[..1]).is_none());
++}
++
++/// A session-only opt-in, bound to the exact seated profile generation. Never
++/// persist a destructive permission to disk or inherit it across account switches.
++static MP72_DELETE: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
++pub fn mp72_delete_unlocked() -> bool {
++    let generation = plx_plex::plex::session::current_snapshot().generation;
++    MP72_DELETE.lock().ok().is_some_and(|g| *g == Some(generation))
++}
++pub fn mp72_toggle_delete() {
++    let generation = plx_plex::plex::session::current_snapshot().generation;
++    if let Ok(mut g) = MP72_DELETE.lock() {
++        *g = if *g == Some(generation) { None } else { Some(generation) };
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn mp72_quality_uses_german_main_audio_and_video_class() {
++    let movie: plx_plex::plex::Metadata = serde_json::from_str(r#"{"Media":[
++        {"videoResolution":"4k","Part":[{"Stream":[
++          {"streamType":2,"codec":"truehd","profile":"atmos","channels":8,"languageCode":"eng"},
++          {"streamType":2,"codec":"ac3","channels":6,"languageCode":"deu"},
++          {"streamType":2,"codec":"truehd","channels":8,"languageCode":"deu","title":"Kommentar"}]}]},
++        {"videoResolution":"1080","Part":[{"Stream":[{"streamType":2,"codec":"truehd","channels":8,"languageCode":"deu"}]}]}]}"#).unwrap();
++    let quality = mp72_quality(&movie);
++    assert_eq!(quality.0, 2160);
++    assert_eq!(quality.2.0, 6);
++    assert_eq!(mp7_technical_audio(&movie.media[0]), "DD 5.1");
++}
++
+ impl SortInfo {
+     fn of(it: &plx_plex::plex::Metadata) -> Self {
+         let score = |n: f64| (n.is_finite() && n > 0.0 && n <= 10.0).then_some(n);
+-        let media = it.media_version(None).map(|(_, media)| media);
++        let media = it.media.first();
+         Self {
+             rating: score(it.rating), rating_image: it.rating_image.clone(),
+             audience_image: it.audience_rating_image.clone(), user_rating: score(it.user_rating),
+@@ -283,6 +425,25 @@ impl SortInfo {
+     }
+ }
+ 
++/// Project the very same version that won the quality sort onto its label.
++pub(crate) fn mp72_quality_projection(it: &plx_plex::plex::Metadata, row: &mut PmsMovie) {
++    let Some(best) = it.media.iter().max_by_key(|m| mp72_media_quality(m)) else { return };
++    let mut sort = SortInfo::of(it);
++    sort.width = best.width;
++    sort.height = best.height;
++    sort.bitrate_kbps = (best.bitrate > 0).then_some(best.bitrate);
++    sort.technical_audio = mp7_technical_audio(best);
++    row.sort_info = Some(sort);
++    row.video_resolution = match mp72_resolution(best) {
++        4320 => Some("8k".into()), 2160 => Some("4k".into()), 1080 => Some("1080".into()),
++        720 => Some("720".into()), 576 => Some("576".into()), 480 => Some("480".into()),
++        _ => (!best.video_resolution.is_empty()).then(|| best.video_resolution.clone()),
++    };
++    let video = || best.part.iter().flat_map(|p| &p.stream).filter(|s| s.stream_type == 1);
++    row.hdr = video().any(|s| s.is_hdr());
++    row.dolby_vision = video().any(|s| s.dovi_present != 0);
++}
++
+ fn is_false(b: &bool) -> bool { !*b }
+ 
+ /// **One version of an item, as the version picker describes it**: the facts a listing carries
+diff --git a/rust-modules/media/src/player/adapter.rs b/rust-modules/media/src/player/adapter.rs
+index d6ec384..bdf6942 100644
+--- a/rust-modules/media/src/player/adapter.rs
++++ b/rust-modules/media/src/player/adapter.rs
+@@ -541,6 +541,7 @@ pub struct PlayerAdapter {
+     uri_finalized: bool,
+     pending_uri_audio: Option<PendingUriAudio>,
+     pending_uri_subtitle: Option<PendingUriSubtitle>,
++    mp72_uri_reader: Option<super::subside::Mp72UriReader>,
+     refused_uri_audio: Option<PendingUriAudio>,
+     refused_uri_subtitle: Option<PendingUriSubtitle>,
+     /// Where a URI driver's captions go: the caption store generation of the subtitle the app draws for it.
+@@ -641,6 +642,7 @@ impl PlayerAdapter {
+             uri_finalized: false,
+             pending_uri_audio: None,
+             pending_uri_subtitle: None,
++            mp72_uri_reader: None,
+             #[cfg(feature = "uri-captions")]
+             uri_captions: Default::default(),
+             #[cfg(feature = "uri-captions")]
+@@ -1196,6 +1198,7 @@ impl PlayerAdapter {
+                     && sent.attempt == attempt && matches!(sent.operation, Operation::Stop(_))) {
+                     if self.uri_route_attempt.is_some_and(|route| route.contract_id() == attempt) {
+                         self.uri_stop_requested = true;
++                        self.mp72_uri_reader = None;
+                     }
+                     self.release_step(ps, &super::release::ReleaseEvent::UriReleaseStarted {
+                         attempt, at: std::time::Instant::now(),
+@@ -1475,6 +1478,7 @@ impl PlayerAdapter {
+ 
+     pub(super) fn bind_uri_attempt(&mut self, attempt: crate::route::RouteStartAttempt,
+         offer_id: crate::route::backend_policy::OfferId) {
++        self.mp72_uri_reader = None;
+         self.uri_route_attempt = Some(attempt);
+         self.uri_offer_id = Some(offer_id);
+         self.uri_recovery = None;
+@@ -1587,6 +1591,7 @@ impl PlayerAdapter {
+ 
+     pub(super) fn finalize_uri_once(&mut self) -> bool {
+         if self.uri_finalized { false } else {
++            self.mp72_uri_reader = None;
+             self.uri_finalized = true;
+             true
+         }
+@@ -1825,6 +1830,7 @@ impl PlayerAdapter {
+                                 let _ = self.stop_timeline(route_attempt);
+                             }
+                         }
++                        self.mp72_uri_reader = None;
+                         self.uri_route_attempt = None;
+                         self.uri_offer_id = None;
+                         self.uri_stop_requested = false;
+@@ -1839,6 +1845,7 @@ impl PlayerAdapter {
+             }
+         }
+         self.deliver_uri_captions(ps);
++        self.sync_mp72_uri_reader(ps);
+         if let Some(attempt) = failed_startup.filter(|attempt|
+             self.uri_route_attempt.is_some_and(|route| route.contract_id() == *attempt)) {
+             // The common startup verdict alone distinguishes mandatory initial selection,
+@@ -1886,6 +1893,36 @@ impl PlayerAdapter {
+         }
+     }
+ 
++    /// Reconcile the original subtitle-only reader against the actual URI attempt.
++    /// A seek, release, track replacement or error retires it before any new cues can land.
++    fn sync_mp72_uri_reader(&mut self, ps: &crate::route::PlaybackSession) {
++        use plx_playback_contract::readout::PlaybackState;
++        let facts = ps.attempt_view().facts();
++        let target = crate::route::mp72_uri_subtitle_target(ps);
++        let attempt = self.uri_route_attempt.map(|a| a.contract_id());
++        if self.uri_delivers_captions() || self.uri_stop_requested || self.uri_finalized
++            || self.uri_seek_awaiting_position.is_some() || facts.seek_pending_ns.is_some()
++            || matches!(facts.status, Some(PlaybackState::Seeking | PlaybackState::Error | PlaybackState::Idle))
++            || target.is_none() || attempt.is_none() {
++            self.mp72_uri_reader = None;
++            return;
++        }
++        let (Some(target), Some(attempt)) = (target, attempt) else { return };
++        let Some(position) = facts.position_ns else { return };
++        if self.mp72_uri_reader.as_ref().is_some_and(|r|
++            r.attempt != attempt || r.ordinal != target.ordinal) {
++            self.mp72_uri_reader = None;
++        }
++        if let Some(reader) = self.mp72_uri_reader.as_ref() {
++            reader.update(position);
++            if reader.failed() && super::desired_sub_idx() >= 0 {
++                super::request_subtitle(-1);
++            }
++        } else if matches!(facts.status, Some(PlaybackState::Playing | PlaybackState::Paused)) {
++            self.mp72_uri_reader = super::subside::Mp72UriReader::start(attempt, &target, position);
++        }
++    }
++
+     /// The existing attempt-bound reporter consumes normalized URI clocks too. Missing native
+     /// position or a non-playing state clears its mailbox, so it cannot repeat an old playhead.
+     fn publish_uri_timeline(&self, ps: &crate::route::PlaybackSession) {
+diff --git a/rust-modules/media/src/player/ass_source.rs b/rust-modules/media/src/player/ass_source.rs
+index df57511..d063212 100644
+--- a/rust-modules/media/src/player/ass_source.rs
++++ b/rust-modules/media/src/player/ass_source.rs
+@@ -822,7 +822,6 @@ pub fn push(generation: u64, track: i32, start_ns: i64, end_ns: i64, payload: &[
+ pub fn seek(generation: u64) {
+     store().seek(generation);
+ }
+-#[cfg(any(test, feature = "test-support"))]
+ pub fn reset() {
+     store().reset();
+ }
+diff --git a/rust-modules/media/src/player/subside.rs b/rust-modules/media/src/player/subside.rs
+index 3ab944b..8ed98f1 100644
+--- a/rust-modules/media/src/player/subside.rs
++++ b/rust-modules/media/src/player/subside.rs
+@@ -155,3 +155,68 @@ mod tests {
+         });
+     }
+ }
++
++/// URI-original captions use the existing bounded FFmpeg extractor and caption stores.
++/// Unlike the feed remux, both the native URI position and the original Part are in
++/// content time. Never start a video/audio decoder or send a command to the native player.
++pub(super) struct Mp72UriReader {
++    pub attempt: plx_playback_contract::AttemptId,
++    pub ordinal: i32,
++    position: Arc<std::sync::atomic::AtomicI64>,
++    stop: Arc<SideStop>,
++    handle: Option<std::thread::JoinHandle<()>>,
++}
++impl Mp72UriReader {
++    pub(super) fn start(attempt: plx_playback_contract::AttemptId, target: &crate::route::SideReaderTarget,
++        position_ns: i64) -> Option<Self> {
++        use std::sync::atomic::{AtomicI64, Ordering};
++        let spec = spec_for(target, position_ns)?;
++        let ordinal = usize::try_from(spec.ordinal).ok()?;
++        let position = Arc::new(AtomicI64::new(position_ns));
++        let stop = SideStop::new();
++        let worker_position = position.clone();
++        let worker_stop = stop.clone();
++        super::ass_source::reset();
++        super::request_subtitle(spec.ordinal);
++        let handle = plx_base::task::spawn("mp72-uri-subtitle", move || {
++            let config = ReadCfg { url: &spec.url, offset_ns: position_ns, ordinal,
++                kbps: spec.part_kbps, clock_only: false };
++            let playpos = || worker_position.load(Ordering::Acquire);
++            let retention = || CaptionRetention { playhead_ns: Some(playpos()), seek_target_ns: None };
++            // Same content-time origin, no synthetic measured delta and no feed PTS clock.
++            let anchor = Anchor::of(0, &[]);
++            for _ in 0..3 {
++                let mut delta = Some(0);
++                let end = JOB.read_once(&config, &worker_stop, &anchor, &mut delta,
++                    &|_| playpos().saturating_sub(15_000_000_000).max(0), &playpos, &||(0, 0),
++                    &retention, &|_| {}, &|_| {});
++                if worker_stop.is_set() || end == RunEnd::Stopped { return; }
++                if end != RunEnd::Failed { break; }
++                std::thread::park_timeout(std::time::Duration::from_millis(500));
++                if worker_stop.is_set() { return; }
++            }
++            // Captions may fail independently. Do not retry the native player or transcode audio.
++            plx_base::eventlog::log("mp72: original subtitle reader failed; native audio/video left unchanged");
++        });
++        plx_base::eventlog::log(&format!("mp72: original subtitle reader ordinal={ordinal} content_ms={}", position_ns / 1_000_000));
++        Some(Self { attempt, ordinal: target.ordinal, position, stop, handle })
++    }
++
++    pub(super) fn update(&self, ns: i64) {
++        self.position.store(ns, std::sync::atomic::Ordering::Release);
++    }
++
++    pub(super) fn failed(&self) -> bool { self.handle.as_ref().is_none_or(|h| h.is_finished()) }
++}
++impl Drop for Mp72UriReader {
++    fn drop(&mut self) {
++        self.stop.trigger();
++        // Keep the cancel-and-join barrier: no old caption worker may publish into a new Part.
++        if let Some(handle) = self.handle.take() {
++            handle.thread().unpark();
++            let _ = handle.join();
++        }
++        super::request_subtitle(-1);
++        super::ass_source::reset();
++    }
++}
+diff --git a/rust-modules/media/src/route/decision.rs b/rust-modules/media/src/route/decision.rs
+index 83d4a80..797fd75 100644
+--- a/rust-modules/media/src/route/decision.rs
++++ b/rust-modules/media/src/route/decision.rs
+@@ -8037,7 +8037,7 @@ pub fn name_refused_forced_audio(ps: &mut PlaybackSession, codec: &str) {
+     crate::player::log(&format!("playback_policy: Force Direct Play refused audio codec {codec} ({friendly})"));
+     let failure = if plx_os::devcaps::audio_codec_id(codec) == "truehd" {
+         let caps = ps.attempt_caps();
+-        let detail = format!("HBR V3: runtime refusal; restore={} switch={} row={:?}; backend={:?}",
++        let detail = format!("MP72 V6: runtime refusal; restore={} switch={} row={:?}; backend={:?}",
+             caps.dts_restored, caps.uri_restore_switch, caps.audio_channels.get("truehd"),
+             ps.attempt_view().backend());
+         crate::player::log(&detail);
+@@ -8260,6 +8260,11 @@ pub fn set_route_notice_for_test(ps: &mut PlaybackSession, kind: RouteNoticeKind
+     ps.push_route_notice(kind);
+ }
+ /// ratingKey of the currently-playing item (for /:/timeline progress reports).
++/// Only a cinema request gets the trailer queue's Next control.
++pub fn mp72_cinema_request(ps: &PlaybackSession) -> Option<(ServerId, &str)> {
++    let r = ps.request.as_ref()?;
++    (r.ctx == plx_data::metadata::MP72_CINEMA_CONTEXT).then_some((r.sid, r.rk.as_str()))
++}
+ pub fn cur_rk(ps: &PlaybackSession) -> String {
+     ps.cur_rk.clone()
+ }
+@@ -16207,7 +16212,7 @@ pub fn subtitle_presenter(ps: &PlaybackSession) -> SubtitlePresenter {
+     if ps.cur_sub_sid == 0 {
+         SubtitlePresenter::None
+     } else if ps.attempt_view().backend() == Some(crate::player::attempt_view::Backend::Uri)
+-        && ps.attempt_caps().dts_restored && !ps.cur_sub_sidecar {
++        && ps.attempt_caps().dts_restored && !ps.cur_sub_sidecar && !ps.cur_sub_client_drawable {
+         SubtitlePresenter::Native
+     } else if !is_transcoding(ps) {
+         SubtitlePresenter::Client
+@@ -16409,6 +16414,20 @@ impl SideReaderTarget {
+ /// file time, is drawn where the picture is (`player::sidecar_clock_ns`) once that scan matches —
+ /// a moment after each remux start, and not at all off this gate, where the sidecar is drawn on
+ /// the remux's own clock as it always was.
++/// An independent read of the original Part in its own content clock. Unlike the
++/// remux reader it never waits on the Feed's video anchor.
++pub fn mp72_uri_subtitle_target(ps: &PlaybackSession) -> Option<SideReaderTarget> {
++    if ps.preview || ps.attempt_view().backend() != Some(crate::player::attempt_view::Backend::Uri)
++        || !ps.attempt_caps().dts_restored || is_transcoding(ps)
++        || !cur_client(ps).is_some_and(|c| c.link() == Some(plx_plex::plex::probe::Location::Local))
++        || !ps.cur_part.starts_with('/') || ps.sess.is_empty() {
++        return None;
++    }
++    let (_, ordinal) = embedded_subtitle_drawn_by_app(ps)?;
++    Some(SideReaderTarget { sid: ps.cur_sid, part: ps.cur_part.clone(),
++        session: ps.sess.clone(), part_kbps: u32::try_from(ps.cur_transport_kbps).unwrap_or(0), ordinal })
++}
++
+ pub fn side_reader_target(ps: &PlaybackSession) -> Option<SideReaderTarget> {
+     if ps.preview || live_family(ps) != RouteFamily::Remux {
+         return None;
+diff --git a/rust-modules/media/src/route/decision_resolve_route_tests.rs b/rust-modules/media/src/route/decision_resolve_route_tests.rs
+index 6bd78d6..bddb983 100644
+--- a/rust-modules/media/src/route/decision_resolve_route_tests.rs
++++ b/rust-modules/media/src/route/decision_resolve_route_tests.rs
+@@ -49,7 +49,7 @@ fn expired_uri_landing_retires_its_unstarted_logical_resource_once() {
+         requirements: Requirements { source: SourceKind::ProgressiveUri,
+             video: Fidelity::Exact, audio: Fidelity::Exact,
+             audio_track: TrackChoice::Selected(42), subtitle_track: TrackChoice::Unspecified },
+-        certified_dolby_vision: None, certified_subtitle_source: None,
++        certified_dolby_vision: None, certified_subtitle_source: None, client_embedded_overlay: false,
+         expires_at: std::time::Instant::now() - std::time::Duration::from_secs(1) };
+     let mut playing = fourk_item(sid, Vec::new());
+     playing.rk = "rk-v".to_owned();
+diff --git a/rust-modules/media/src/route/decision_version_tests.rs b/rust-modules/media/src/route/decision_version_tests.rs
+index 0fe9f18..f03fb9c 100644
+--- a/rust-modules/media/src/route/decision_version_tests.rs
++++ b/rust-modules/media/src/route/decision_version_tests.rs
+@@ -608,6 +608,7 @@ impl crate::route::uri_preflight::OriginalQualifier for QualifiedOriginal {
+                 audio_track: TrackChoice::Selected(31342), subtitle_track: subtitle_choice },
+             certified_dolby_vision: None,
+             certified_subtitle_source: subtitle,
++            client_embedded_overlay: false,
+             expires_at: std::time::Instant::now() + std::time::Duration::from_secs(15),
+         })
+     }
+diff --git a/rust-modules/media/src/route/plan.rs b/rust-modules/media/src/route/plan.rs
+index 2ec0b8c..cf3858b 100644
+--- a/rust-modules/media/src/route/plan.rs
++++ b/rust-modules/media/src/route/plan.rs
+@@ -2152,6 +2152,12 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
+                 Some(item) => (Some(item), None),
+                 None => match plx_data::metadata::fetch_playing_item_choosing(client, env.sid, rk, |it| {
+                     let versions = plx_data::pms::versions_of(it);
++                    if env.preview {
++                        if let Some((_, media)) = it.media.iter().enumerate().find(|(_, m)| m.id.0 != 0
++                            && m.part.first().is_some_and(|p| p.key == part)) {
++                            return Some(media.id);
++                        }
++                    }
+                     let picked = automatic_version(&versions, env)?;
+                     if env.uri_offers.original && env.uri_preflight_port.as_ref()
+                         .is_some_and(|port| port.evidence().certified.progressive_uri)
+@@ -2352,12 +2358,21 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
+                         .and_then(|_| item.subs.iter().find(|sub| sub.selected && sub.id > 0)))
+             });
+             let source_sub_sid = source_sub_stream.filter(|sub| !sub.external).map_or(0, |sub| sub.id);
+-            let requires_client_subtitle = source_sub_stream.is_some_and(|sub| sub.external);
++            // The restored native path plays the Part with no native subtitle selection.
++            // Only a local, real Part can be read separately by the common extractor.
++            let client_embedded_overlay = env.caps.dts_restored && !env.preview
++                && client.link() == Some(plx_plex::plex::probe::Location::Local)
++                && part.starts_with('/')
++                && source_sub_stream.is_some_and(|s| !s.external
++                    && super::uri_preflight::mp72_overlay_codec(&s.codec));
++            let requires_client_subtitle = client_embedded_overlay
++                || source_sub_stream.is_some_and(|sub| sub.external);
+             // A selected source stream requires its exact native index. Off is an explicit
+             // viewer decision when the file contains embedded subtitles; Unspecified is safe when
+             // there is no embedded subtitle for the native decoder to auto-select (sidecar-only
+             // parts have numSubtitleTracks == 0 in `com.webos.media`).
+-            let subtitle_choice = original_subtitle_choice(source_sub_sid, plan.playing.as_ref());
++            let subtitle_choice = original_subtitle_choice(
++                if client_embedded_overlay { 0 } else { source_sub_sid }, plan.playing.as_ref());
+             let source_selection = SourceSelection { server: env.sid, part_id: plan.part_id,
+                 audio_sid: source_audio.as_ref().map_or(0, |(_, _, sid)| *sid),
+                 // Common intent keeps an external sidecar's real selected SID. Native URI
+@@ -2367,7 +2382,13 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
+                 audio_contract: env.audio_enhancements };
+             plan.source_selection = Some(source_selection);
+             // The guards that skip qualification, and the reason each leaves on the plan.
++            let prefer_feed = env.backends.feed && env.caps.dts_restored
++                && plan.playing.as_ref().is_some_and(|p| p.dovi.present)
++                && lang_matches("de", &source_audio_lang)
++                && mp72_dv_feed_audio(source_audio.as_ref().map_or(acodec, |(_, codec, _)| codec.as_str()));
++            if prefer_feed { crate::player::log("MP72 V6: German Dolby Digital(+)/Dolby Vision uses Feed"); }
+             plan.uri_decline = match env.uri_preflight_port.as_ref() {
++                Some(_) if prefer_feed => Some(super::uri_preflight::UriDecline::NotOffered),
+                 None => Some(super::uri_preflight::UriDecline::NoPort),
+                 Some(_) if !env.uri_offers.original => Some(super::uri_preflight::UriDecline::NotOffered),
+                 Some(_) if !((env.audio_sid <= 0 || source_audio.is_some())
+@@ -2480,7 +2501,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
+                         || (!adaptive_capable && client.link() != Some(plx_plex::plex::probe::Location::Relay)),
+                     // A retry carries a selected stream id, not necessarily a burn request.
+                     // On restored HBR URI only, attempt exact embedded identity before falling back.
+-                    requires_subtitle_burn: env.sub_sid > 0 && !client_drawn_sidecar
++                    requires_subtitle_burn: env.sub_sid > 0 && !client_drawn_sidecar && !client_embedded_overlay
+                         && !(env.caps.dts_restored && port.evidence().certified.subtitle_track
+                             && source_sub_stream.is_some_and(|s| !s.external && s.id == env.sub_sid
+                                 && matches!(s.codec.to_lowercase().as_str(), "srt" | "subrip" | "pgs" | "hdmv_pgs_subtitle"))),
+@@ -2536,8 +2557,8 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
+                     // driver that delivers none): the landing tells the renderer its ordinal, as an
+                     // embedded track's on a Feed play. A pipeline that draws its own certifies none, and
+                     // only a build with such a driver (`uri-captions`, Tizen) has one to certify it.
+-                    #[cfg(feature = "uri-captions")]
+-                    if known.certified_subtitle_source.is_some() {
++                    if known.client_embedded_overlay
++                        || cfg!(feature = "uri-captions") && known.certified_subtitle_source.is_some() {
+                         plan.sub_render_ordinal = plan.playing.as_ref().and_then(|item| {
+                             let i = item.subs.iter().position(|sub|
+                                 sub.id == source_selection.subtitle_sid && !sub.external)?;
+@@ -2561,7 +2582,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
+                 // PMS decision, track write, or encoder request for the rejected candidate.
+                 return plan;
+             }
+-            let pms_uri_possible = !forced && !env.preview
++            let pms_uri_possible = !prefer_feed && !forced && !env.preview
+                 && env.uri_offers.any_pms()
+                 && env.uri_preflight_port.as_ref().is_some_and(|port| port.could_qualify_pms());
+             if !env.backends.feed && !pms_uri_possible {
+@@ -4551,7 +4572,7 @@ fn uri_original_audio_track_plays(
+ fn uri_hbr_detail(caps: &plx_os::devcaps::Caps, engine: plx_plex::plex::session::UriEngine,
+     decline: Option<super::uri_preflight::UriDecline>, codec: &str) -> String {
+     let id = plx_os::devcaps::audio_codec_id(codec);
+-    format!("HBR V3: URI={engine:?}/{decline:?}; restore={} switch={} row={:?} ceiling={:?} decode={}",
++    format!("MP72 V6: URI={engine:?}/{decline:?}; restore={} switch={} row={:?} ceiling={:?} decode={}",
+         caps.dts_restored, caps.uri_restore_switch, caps.audio_channels.get(id.as_ref()),
+         caps.native_ceiling.get(id.as_ref()), caps.app_lossy_in_force.contains(id.as_ref()))
+ }
+@@ -4586,6 +4607,16 @@ fn refused_audio_codec(
+ /// choice, else the file default), before any eligible-codec filter or sibling stand-in. It
+ /// names the source for [`SourceSelection`] and the URI qualifier; it never ranks or replaces the
+ /// track a Direct Play pass picks, so it changes no Auto or Force route.
++fn mp72_dv_feed_audio(codec: &str) -> bool {
++    matches!(codec.to_ascii_lowercase().as_str(), "ac3" | "eac3" | "ac-3" | "ec-3")
++}
++
++#[test]
++fn mp72_dv_feed_audio_preserves_high_bitrate_codecs() {
++    for c in ["ac3", "eac3", "ac-3", "ec-3"] { assert!(mp72_dv_feed_audio(c)); }
++    for c in ["truehd", "mlp", "dts", "dca"] { assert!(!mp72_dv_feed_audio(c)); }
++}
++
+ fn pick_source_audio(
+     tracks: &[plx_data::metadata::Stream], acodec: &str, prefs: AudioLangPrefs<'_>, session_pick: i64,
+ ) -> Option<(i32, String, i64)> {
+diff --git a/rust-modules/media/src/route/uri_offer.rs b/rust-modules/media/src/route/uri_offer.rs
+index 72e6674..f9c9f75 100644
+--- a/rust-modules/media/src/route/uri_offer.rs
++++ b/rust-modules/media/src/route/uri_offer.rs
+@@ -91,6 +91,7 @@ impl QualifiedUriOffer {
+             known.source,
+             known.requirements,
+             known.certified_subtitle_source.as_ref(),
++            known.client_embedded_overlay,
+             initial,
+             pms_duration_ms,
+             known.expires_at,
+@@ -105,7 +106,7 @@ impl QualifiedUriOffer {
+         initial: plx_playback_contract::InitialPlayback,
+         pms_duration_ms: u64,
+         expires_at: std::time::Instant) -> Result<Self, Failure> {
+-        Self::build(offer_id, recipe, route_start, selection, source, requirements, None,
++        Self::build(offer_id, recipe, route_start, selection, source, requirements, None, false,
+             initial, pms_duration_ms, expires_at)
+     }
+ 
+@@ -118,6 +119,7 @@ impl QualifiedUriOffer {
+         source: UriSource,
+         requirements: plx_playback_contract::Requirements,
+         certified_subtitle_source: Option<&super::uri_preflight::SourceSubtitle>,
++        client_embedded_overlay: bool,
+         initial: plx_playback_contract::InitialPlayback,
+         pms_duration_ms: u64,
+         expires_at: std::time::Instant,
+@@ -153,7 +155,10 @@ impl QualifiedUriOffer {
+         let selected_subtitle = (selection.subtitle_sid > 0).then(||
+             plx_playback_contract::TrackChoice::Selected(selection.subtitle_sid as u64));
+         let client_sidecar = offer_id == OfferId::URI_ORIGINAL
+-            && certified_subtitle_source.is_some_and(|sub| !sub.embedded && !sub.codec.is_empty());
++            && certified_subtitle_source.is_some_and(|sub| !sub.codec.is_empty()
++                && (!sub.embedded || client_embedded_overlay
++                    && requirements.subtitle_track == plx_playback_contract::TrackChoice::Off
++                    && super::uri_preflight::mp72_overlay_codec(&sub.codec)));
+         let original_subtitle_mismatch = selected_subtitle.is_some_and(|choice| {
+             if client_sidecar {
+                 !matches!(
+@@ -217,10 +222,29 @@ mod tests {
+             },
+             certified_dolby_vision: None,
+             certified_subtitle_source,
++            client_embedded_overlay: false,
+             expires_at: std::time::Instant::now() + std::time::Duration::from_secs(30),
+         }
+     }
+ 
++    #[test]
++    fn mp72_original_offer_overlay_keeps_native_subtitle_off() {
++        let ticket = super::super::RouteStartTransaction::fixture(17);
++        let initial = InitialPlayback { position: None, paused: false };
++        let selection = base_selection(118);
++        for codec in ["srt", "pgs", "dvd_subtitle"] {
++            let mut known = known_source(selection, TrackChoice::Off,
++                Some(SourceSubtitle { codec: codec.into(), embedded: true }));
++            known.client_embedded_overlay = true;
++            let offer = QualifiedUriOffer::new_original(ticket, selection, known, initial, 60_000);
++            assert_eq!(offer.is_ok(), codec != "dvd_subtitle");
++            if let Ok(offer) = offer {
++                assert_eq!(offer.requirements.subtitle_track, TrackChoice::Off);
++                assert_eq!(offer.requirements.audio_track, TrackChoice::Selected(41));
++            }
++        }
++    }
++
+     #[test]
+     fn original_offer_accepts_certified_external_sidecar_and_rejects_uncertified_or_embedded_mismatch() {
+         let ticket = super::super::RouteStartTransaction::fixture(17);
+diff --git a/rust-modules/media/src/route/uri_preflight.rs b/rust-modules/media/src/route/uri_preflight.rs
+index 59524b3..d74b3c8 100644
+--- a/rust-modules/media/src/route/uri_preflight.rs
++++ b/rust-modules/media/src/route/uri_preflight.rs
+@@ -412,6 +412,8 @@ pub struct KnownSource {
+     /// Source-specific DV certificate. `None` is enough only when PMS reports no DV.
+     pub certified_dolby_vision: Option<plx_data::metadata::Dovi>,
+     pub certified_subtitle_source: Option<SourceSubtitle>,
++    /// Original Part read independently by the common subtitle extractor. Native track stays Off.
++    pub client_embedded_overlay: bool,
+     pub expires_at: Instant,
+ }
+ 
+@@ -805,12 +807,13 @@ impl ResolvePort {
+         let dovi = request.dolby_vision;
+         let subtitle = request.subtitle_source.clone();
+         let subtitle_choice = request.subtitle_choice;
++        let client_subtitle = request.requires_client_subtitle;
+         match self.qualifier.qualify(off, request) {
+             Verdict::Known(known) => {
+                 // The certificate is judged against this play first (its selection, then the subtitle it
+                 // must carry), then the display path it would use: separate reasons, so a tester knows
+                 // what to change and what to report.
+-                if let Some(gap) = known.certificate_gap(selected, dovi, subtitle.as_ref(), subtitle_choice) {
++                if let Some(gap) = known.certificate_gap(selected, dovi, subtitle.as_ref(), subtitle_choice, client_subtitle) {
+                     Verdict::Unknown(gap)
+                 } else if !evidence.permits(known.requirements, preview) {
+                     Verdict::Unknown(UriDecline::NoDisplayEvidence)
+@@ -867,7 +870,7 @@ impl KnownSource {
+     /// together are the one boolean this check has always been; the split only names which group
+     /// failed.
+     fn certificate_gap(&self, selected: SourceSelection, dovi: plx_data::metadata::Dovi,
+-        subtitle: Option<&SourceSubtitle>, subtitle_choice: TrackChoice) -> Option<UriDecline> {
++        subtitle: Option<&SourceSubtitle>, subtitle_choice: TrackChoice, client_subtitle: bool) -> Option<UriDecline> {
+         let subtitle_selected = selected.subtitle_sid > 0;
+         // A selected subtitle's native track is the subtitle group's to answer for, so the rest
+         // is asked of the source without it.
+@@ -885,6 +888,10 @@ impl KnownSource {
+             && self.expires_at > Instant::now()) {
+             Some(UriDecline::CertificateMismatch)
+         } else if subtitle_selected && !match subtitle {
++            Some(sub) if sub.embedded && self.client_embedded_overlay =>
++                client_subtitle && self.requirements.subtitle_track == TrackChoice::Off
++                    && self.certified_subtitle_source.as_ref() == Some(sub)
++                    && mp72_overlay_codec(&sub.codec),
+             Some(sub) if sub.embedded =>
+                 self.source.can_supply(self.requirements)
+                     && self.requirements.subtitle_track == TrackChoice::Selected(selected.subtitle_sid as u64)
+@@ -905,6 +912,11 @@ impl KnownSource {
+ /// the staged driver source (the driver's own TTL is 30 s).
+ pub const SOURCE_VERDICT_TTL: Duration = Duration::from_secs(30);
+ 
++/// The independent demux path has a text decoder for SubRip and a bitmap decoder for PGS.
++pub fn mp72_overlay_codec(codec: &str) -> bool {
++    matches!(codec.to_ascii_lowercase().as_str(), "srt" | "subrip" | "pgs" | "hdmv_pgs_subtitle")
++}
++
+ impl KnownSource {
+     /// The certificate of a URL carrier: `request`'s own Part, carried by `url` as a progressive
+     /// source, exact video and audio. The Part lists its audio in order, so the selected stream's
+@@ -931,6 +943,7 @@ impl KnownSource {
+             certified_dolby_vision: (request.dolby_vision.present && request.standard.dolby_vision)
+                 .then_some(request.dolby_vision),
+             certified_subtitle_source: None,
++            client_embedded_overlay: false,
+             expires_at: crate::player::adapter::uri_source_expiry_after(ttl),
+         }
+     }
+@@ -1299,6 +1312,7 @@ mod tests {
+                     } else { request.subtitle_choice } },
+                 certified_dolby_vision: self.dovi,
+                 certified_subtitle_source: self.subtitle.clone(),
++                client_embedded_overlay: false,
+                 expires_at: if self.expired { Instant::now() - std::time::Duration::from_secs(1) }
+                     else { Instant::now() + std::time::Duration::from_secs(5) } })
+         }
+diff --git a/rust-modules/platform-webos/src/media.rs b/rust-modules/platform-webos/src/media.rs
+index 8c7fb57..e54d81a 100644
+--- a/rust-modules/platform-webos/src/media.rs
++++ b/rust-modules/platform-webos/src/media.rs
+@@ -207,6 +207,8 @@ impl ProductQualifier {
+ 
+ #[cfg(feature = "play-uri")]
+ impl OriginalQualifier for ProductQualifier {
++    fn carries_client_subtitle(&self) -> bool { true }
++
+     fn qualify(&self, _off: &plx_base::task::OffFrame, request: OriginalRequest) -> Verdict {
+         if !request.uri_opt_in { return Verdict::Unknown(UriDecline::NotOptedIn); }
+         if let Some(gap) = request.standard.first_gap() { return Verdict::Unknown(gap); }
+@@ -230,6 +232,28 @@ impl OriginalQualifier for ProductQualifier {
+                 check,
+             );
+         }
++        if request.requires_client_subtitle {
++            let Some(sub) = request.subtitle_source.as_ref() else {
++                return Verdict::Unknown(UriDecline::SubtitleNotCarried);
++            };
++            if sub.embedded {
++                let id = u64::try_from(request.selection.subtitle_sid).ok();
++                let mut matching = request.subtitle_streams.iter().filter(|s| Some(s.sid) == id);
++                if request.subtitle_choice != plx_playback_contract::TrackChoice::Off
++                    || !plx_media::route::uri_preflight::mp72_overlay_codec(&sub.codec)
++                    || id.is_none_or(|id| id == 0)
++                    || matching.next().is_none_or(|s| s.ordinal < 0 || s.codec != sub.codec)
++                    || matching.next().is_some() {
++                    return Verdict::Unknown(UriDecline::SubtitleNotCarried);
++                }
++                known.client_embedded_overlay = true;
++            } else if request.selection.subtitle_sid <= 0
++                || !matches!(sub.codec.as_str(), "srt" | "subrip" | "ass" | "ssa" | "webvtt" | "vtt" | "text") {
++                return Verdict::Unknown(UriDecline::SubtitleNotCarried);
++            }
++            known.certified_subtitle_source = Some(sub.clone());
++            return Verdict::Known(known);
++        }
+         if let Some(sub) = request.subtitle_source.as_ref().filter(|s| s.embedded) {
+             let Some(id) = u64::try_from(request.selection.subtitle_sid).ok().filter(|id| *id > 0) else {
+                 return Verdict::Unknown(UriDecline::SubtitleNotCarried);
+diff --git a/rust-modules/platform-webos/src/media_tests.rs b/rust-modules/platform-webos/src/media_tests.rs
+index ff1d430..37c5074 100644
+--- a/rust-modules/platform-webos/src/media_tests.rs
++++ b/rust-modules/platform-webos/src/media_tests.rs
+@@ -106,6 +106,7 @@ mod uri_boot_tests {
+                         Duration::from_secs(30)),
+                 certified_dolby_vision: None,
+                 certified_subtitle_source: None,
++                client_embedded_overlay: false,
+             })
+         }
+     }
+@@ -128,7 +129,7 @@ mod uri_boot_tests {
+                     subtitle_track: TrackChoice::Unspecified },
+                 expires_at: plx_media::player::adapter::uri_source_expiry_after(
+                     Duration::from_secs(30)),
+-                certified_dolby_vision: None, certified_subtitle_source: None,
++                certified_dolby_vision: None, certified_subtitle_source: None, client_embedded_overlay: false,
+             })
+         }
+     }
+diff --git a/rust-modules/plex/src/plex/library.rs b/rust-modules/plex/src/plex/library.rs
+index b455c28..3bb1720 100644
+--- a/rust-modules/plex/src/plex/library.rs
++++ b/rust-modules/plex/src/plex/library.rs
+@@ -307,6 +307,14 @@ impl Client {
+         self.get_json(&metadata_many_path(rating_keys))
+     }
+ 
++    /// MP72 quality-sort details: read existing analysis only, never ask PMS to refresh.
++    pub fn mp72_quality_many(&self, rating_keys: &[&str]) -> Option<MediaContainer> {
++        if rating_keys.is_empty() || rating_keys.len() > 48 || rating_keys.iter()
++            .any(|k| k.is_empty() || !k.bytes().all(|b| b.is_ascii_digit())) { return None; }
++        self.get_json(&QueryBuilder::new(format!("/library/metadata/{}", rating_keys.join(",")))
++            .int("skipRefresh", 1).str("excludeElements", "Similar,Chapter,Marker,Review,Extras").build())
++    }
++
+     /// GET /library/metadata/{rating_key}/children (D-5 undocumented but real) → `.metadata[]`.
+     pub fn children(&self, rating_key: &str) -> Option<MediaContainer> {
+         self.get_json(&format!("/library/metadata/{rating_key}/children"))
+diff --git a/rust-modules/screens/src/detail/mod.rs b/rust-modules/screens/src/detail/mod.rs
+index eea6262..5c4a4b4 100644
+--- a/rust-modules/screens/src/detail/mod.rs
++++ b/rust-modules/screens/src/detail/mod.rs
+@@ -4709,7 +4709,7 @@ impl DetailScreen {
+             fx.note(PresentEvent::Motion);
+         }
+         if ease(&mut self.preview_art, view.art, dt)
+-            | ease(&mut self.preview_prose, view.prose, dt)
++            | ease(&mut self.preview_prose, if full_trailer { view.prose } else { 1.0 }, dt)
+             | ease(&mut self.preview_synopsis, synopsis_target, dt)
+             | ease(&mut self.preview_chrome, chrome_target, dt)
+             | ease(&mut self.preview_field, field_target, dt)
+@@ -4925,7 +4925,7 @@ impl DetailScreen {
+         // `!hero_set().trailer` and then drive `ELEM_TRAILER` directly to prove `activate_hero`'s
+         // handling stays correct even though the disc itself is never shown.)
+         hero::HeroSet {
+-            delete: self.delete_allowed && self.detail(meta).and_then(hero_delete_subject).is_some(),
++            delete: plx_base::paths::app_id() != "com.beb.plxnative.mp7" && self.delete_allowed && self.detail(meta).and_then(hero_delete_subject).is_some(),
+             play_trailer: self.detail(meta).and_then(hero::trailer_play).is_some(),
+             version: self.detail(meta).is_some_and(|d| hero_versions(d).len() >= 2),
+             tracks: self.detail(meta).is_some_and(|d| meta.has_preplay_tracks(d.sid, d.play_rk(), taken_version(d))),
+diff --git a/rust-modules/screens/src/library/menu.rs b/rust-modules/screens/src/library/menu.rs
+index 5f5da82..dab9487 100644
+--- a/rust-modules/screens/src/library/menu.rs
++++ b/rust-modules/screens/src/library/menu.rs
+@@ -43,6 +43,7 @@ pub enum Action {
+     Select(SectionAddress),
+     Recheck,
+     Favourites,
++    Posters,
+ }
+ 
+ /// A menu's rows: identity string per focusable row (the stable name focus follows across a
+@@ -443,6 +444,11 @@ fn sort_filter_draft(
+     form = form.section(sort_section(plx_os::i18n::msg::browse_library_sort(), sorts, sort_index,
+         sort_desc, &mut stamp, &mut selected));
+     form = form.section(filter_section(unwatched, genre, current == LibraryType::Primary, &mut stamp));
++    if plx_base::paths::app_id() == "com.beb.plxnative.mp7" {
++        stamp.tag(42);
++        form = form.section(choice(MenuSection::new("Darstellung"), "posters".into(),
++            Action::Posters, Row::new("Plakate pro Reihe").chevron(true)));
++    }
+     MenuDraft { stamp: stamp.finish(), form, selected, title: String::new() }
+ }
+ 
+@@ -700,6 +706,12 @@ impl LibraryMenu {
+                 StoreId::Browse,
+                 StoreCmd::Browse(BrowseCmd::RecheckShares),
+             ))),
++            Out::Picked(Action::Posters) => {
++                fx.push(Fx::App(AppFx::Loop(
++                    crate::registry::LoopReq::OpenSettings(crate::registry::SettingsPage::UnderPosters),
++                )));
++                fx.push(Fx::Nav(NavOp::Dismiss(self.entry)));
++            }
+             Out::Picked(Action::Favourites) => {
+                 fx.push(Fx::App(AppFx::Loop(
+                     crate::registry::LoopReq::OpenSettings(crate::registry::SettingsPage::LibraryFavourites),
+diff --git a/rust-modules/screens/src/library/parts.rs b/rust-modules/screens/src/library/parts.rs
+index a1a3001..959f1d7 100644
+--- a/rust-modules/screens/src/library/parts.rs
++++ b/rust-modules/screens/src/library/parts.rs
+@@ -671,6 +671,15 @@ impl<H: Host<Elem = u32>> CardSource<H> for GridSrc<'_, '_> {
+         if let Some(item) = self.view.item(i).filter(|item| item.kind == 3) {
+             plx_ui::widgets::still_overlay(p, &tile_facts::of(item), tile.rect, tile.radius, plx_ui::widgets::StillFooter::Shelf, measure);
+         }
++        if plx_base::paths::app_id() == "com.beb.plxnative.mp7" {
++            if let Some(n) = self.view.item(i).and_then(|item| item.sort_info.as_ref())
++                .map(|s| s.media_count).filter(|n| *n > 1) {
++                let label = n.to_string();
++                let w = plx_ui::widgets::badge_w(&label, None, measure);
++                plx_ui::widgets::badge(p, tile.rect.x + tile.rect.w - w - 5.0,
++                    tile.rect.y + 22.0, &label, None, plx_ui::widgets::BadgeStyle::OverArt, measure);
++            }
++        }
+         // A smart collection wears its mark, focused or not, on the popped tile's rect.
+         if self.collections() && self.view.item(i).is_some_and(|item| item.smart) {
+             plx_ui::collection_tile::draw_smart_mark(p, tile.rect);
+diff --git a/rust-modules/screens/src/registry/sort_info.rs b/rust-modules/screens/src/registry/sort_info.rs
+index 8043d12..6d90f12 100644
+--- a/rust-modules/screens/src/registry/sort_info.rs
++++ b/rust-modules/screens/src/registry/sort_info.rs
+@@ -108,7 +108,7 @@ fn terms_of(kind: c_int) -> &'static [&'static str] {
+ /// Last episode added, any sort a later server declares and any sort whose fact a row of that kind
+ /// does not carry; for those the grid keeps its captions.
+ pub(crate) fn shows_value(kind: c_int, key: &str) -> bool {
+-    terms_of(kind).contains(&term(kind, key))
++    terms_of(kind).contains(&term(kind, key)) || (kind == KIND_MOVIE && term(kind, key) == "mp72Quality")
+ }
+ 
+ /// The label a library grid draws under `item` while it is sorted by `key` and `today` is the
+@@ -200,7 +200,7 @@ fn value(item: &PmsMovie, key: &str, today: Option<[i32; 3]>) -> Option<SortValu
+             None if never_played => return Some(never()),
+             None => None,
+         },
+-        "mediaHeight" if !container => {
++        criterion @ ("mediaHeight" | "mp72Quality") if !container => {
+             let width = facts.map_or(0, |f| f.width);
+             let height = facts.map_or(0, |f| f.height);
+             plus = facts.is_some_and(|f| f.media_count > 1);
+@@ -210,6 +210,9 @@ fn value(item: &PmsMovie, key: &str, today: Option<[i32; 3]>) -> Option<SortValu
+                 if let Some(audio) = facts.map(|f| f.technical_audio.as_str()).filter(|s| !s.is_empty()) {
+                     label.push_str(" · "); label.push_str(audio);
+                 }
++                if let Some(n) = facts.map(|f| f.media_count).filter(|n| *n > 1 && criterion == "mp72Quality") {
++                    label.push_str(&format!(" · ×{n}"));
++                }
+                 label
+             })
+         }
+diff --git a/rust-modules/screens/src/settings.rs b/rust-modules/screens/src/settings.rs
+index 9348767..d785478 100644
+--- a/rust-modules/screens/src/settings.rs
++++ b/rust-modules/screens/src/settings.rs
+@@ -1106,6 +1106,8 @@ enum RootId {
+     Diagnostics,
+     Legal,
+     About,
++    Mp72Delete,
++    Mp72Cinema,
+     Extension(u32),
+ }
+ 
+@@ -1130,6 +1132,8 @@ impl FormId for RootId {
+             RootId::Diagnostics => 12,
+             RootId::Extension(_) => 14,
+             RootId::UpdateCheck => 15,
++            RootId::Mp72Delete => 16,
++            RootId::Mp72Cinema => 17,
+             // the base; `root_form` adds the position (`item_keyed`)
+             RootId::Plaintext(_) => PLAINTEXT_KEY_BASE,
+         })
+@@ -1153,6 +1157,8 @@ impl FormId for RootId {
+             RootId::Legal => "legal",
+             RootId::About => "about",
+             RootId::Extension(_) => "extension",
++            RootId::Mp72Delete => "mp72_delete",
++            RootId::Mp72Cinema => "mp72_cinema",
+         })
+     }
+ }
+@@ -1165,6 +1171,8 @@ enum Action {
+     Door,
+     AutoSignIn,
+     UpdateCheck,
++    Mp72Delete,
++    Mp72Cinema,
+     /// A server's "connect without encryption" switch.
+     Plaintext(ServerMachineId),
+     /// Host-provided extension menu row.
+@@ -1344,6 +1352,8 @@ fn sentence_for_row(id: Option<&RootId>, ext: Option<&crate::registry::Extension
+         Some(RootId::Diagnostics) => Cow::Borrowed(msg::settings_diagnostics_detail()),
+         Some(RootId::Legal) => Cow::Borrowed(msg::settings_legal_detail()),
+         Some(RootId::About) => Cow::Borrowed(msg::settings_about_detail()),
++        Some(RootId::Mp72Cinema) => Cow::Borrowed("0–5 zufällige deutsche Trailer vor einem neu gestarteten Film. OK wechselt die Anzahl. Nicht bei Fortsetzen oder Serien."),
++        Some(RootId::Mp72Delete) => Cow::Borrowed("Nur für diese Anmeldung freigeben. Vor dem Löschen ist eine Bestätigung erforderlich."),
+         Some(RootId::Extension(_)) => ext
+             .filter(|r| !r.detail.is_empty())
+             .map(|r| Cow::Owned(r.detail.clone()))
+@@ -1389,8 +1399,8 @@ fn root_form_with_extension(inputs: &RootInputs, extension_row: Option<&crate::r
+             RootId::UnderPosters,
+             RowKind::Nav(SettingsPage::UnderPosters),
+             Action::Door,
+-            Row::new(plx_os::i18n::msg::under_posters_title())
+-                .value(under_posters::summary(inputs.under_posters))
++            Row::new(if plx_base::paths::app_id() == "com.beb.plxnative.mp7" { "Plakate / Filmübersicht".to_string() } else { plx_os::i18n::msg::under_posters_title().to_string() })
++                .value(if plx_base::paths::app_id() == "com.beb.plxnative.mp7" { format!("{} / {}", inputs.under_posters.poster_columns, under_posters::summary(inputs.under_posters)) } else { under_posters::summary(inputs.under_posters) })
+                 .chevron(true),
+         );
+     let playback = FormSection::new(plx_os::i18n::msg::settings_playback_section())
+@@ -1493,6 +1503,12 @@ fn root_form_with_extension(inputs: &RootInputs, extension_row: Option<&crate::r
+             Action::Door,
+             Row::new(plx_os::i18n::msg::settings_legal_title()).chevron(true),
+         );
++    if signed_in && plx_base::paths::app_id() == "com.beb.plxnative.mp7" {
++        support = support.item(RootId::Mp72Cinema, RowKind::Button, Action::Mp72Cinema,
++            Row::new("Kinotrailer (Aus / 1–5)").value(match plx_data::pms::mp72_cinema_count() { 0 => "Aus".to_string(), n => n.to_string() }));
++        support = support.item(RootId::Mp72Delete, RowKind::Toggle, Action::Mp72Delete,
++            Row::new("Medien löschen erlauben").toggle(plx_data::pms::mp72_delete_unlocked()));
++    }
+     if let Some(ext) = extension_row {
+         let mut row = Row::new(&ext.label).chevron(true);
+         if !ext.detail.is_empty() {
+@@ -1686,6 +1702,14 @@ impl RootPage {
+                 self.pending_auto = Some((on, receipt));
+                 self.rebuild(directory);
+             }
++            Action::Mp72Cinema => {
++                plx_data::pms::mp72_next_cinema_count();
++                self.rebuild(directory);
++            }
++            Action::Mp72Delete => {
++                plx_data::pms::mp72_toggle_delete();
++                self.rebuild(directory);
++            }
+             Action::UpdateCheck => {
+                 let on = !self.state.update_check;
+                 fx.push(Fx::App(AppFx::Loop(super::registry::LoopReq::SetUpdateCheck(on))));
+diff --git a/rust-modules/screens/src/settings_under_posters.rs b/rust-modules/screens/src/settings_under_posters.rs
+index 255c2f4..ed7daf9 100644
+--- a/rust-modules/screens/src/settings_under_posters.rs
++++ b/rust-modules/screens/src/settings_under_posters.rs
+@@ -240,7 +240,7 @@ fn under_posters_form(v: UnderPosters) -> Form<UpId, UpAction, SettingsPage> {
+     let rows = rows.item(UpId::SortValue, RowKind::Toggle, UpAction::SortValue,
+         Row::new(msg::under_posters_sort_value()).toggle(v.sort_value))
+         .item(UpId::Columns, RowKind::Button, UpAction::Columns,
+-            Row::new(msg::under_posters_mp7_columns()).value(v.poster_columns.to_string()));
++            Row::new(if plx_base::paths::app_id() == "com.beb.plxnative.mp7" { "Plakate pro Reihe (6 / 8 / 10 / 12)" } else { msg::under_posters_mp7_columns() }).value(v.poster_columns.to_string()));
+     let reset = FormSection::new("").item(
+         UpId::Reset,
+         RowKind::Button,
+diff --git a/rust-modules/src/app/adapters/media_delete.rs b/rust-modules/src/app/adapters/media_delete.rs
+index 1fc956e..f97331d 100644
+--- a/rust-modules/src/app/adapters/media_delete.rs
++++ b/rust-modules/src/app/adapters/media_delete.rs
+@@ -10,6 +10,9 @@ fn admitted_client(req: &MediaDeleteRequest) -> Result<&'static Client, DeleteRe
+     if profile.generation != req.profile {
+         return Err(DeleteResult::IdentityChanged);
+     }
++    if plx_base::paths::app_id() == "com.beb.plxnative.mp7" && !plx_data::pms::mp72_delete_unlocked() {
++        return Err(DeleteResult::Forbidden);
++    }
+     if !session.active_profile_is_admin() || session.account_token.is_empty()
+         || !plex::server_facts(req.sid).is_some_and(|facts| facts.owned) {
+         return Err(DeleteResult::Forbidden);
+diff --git a/rust-modules/src/app/bridge.rs b/rust-modules/src/app/bridge.rs
+index 475b3d4..a3378d7 100644
+--- a/rust-modules/src/app/bridge.rs
++++ b/rust-modules/src/app/bridge.rs
+@@ -2012,7 +2012,7 @@ impl Bridge<'_> {
+             next.servers = std::sync::Arc::new(self.retained.client_keys.iter().filter_map(|(sid, _)| self.retained.client_keys.facts(sid)
+                 .map(|facts| (facts.machine_id.clone(), sid))).collect());
+         }
+-        let deletable = if next.settled && next.session.active_profile_is_admin()
++        let deletable = if (plx_base::paths::app_id() != "com.beb.plxnative.mp7" || plx_data::pms::mp72_delete_unlocked()) && next.settled && next.session.active_profile_is_admin()
+             && !next.session.account_token.is_empty() {
+             self.retained.client_keys.iter().filter_map(|(sid, key)| {
+                 let owned = self.retained.client_keys.facts(sid).is_some_and(|f| f.described.is_some_and(|facts| facts.owned));
+diff --git a/rust-modules/src/app/content.rs b/rust-modules/src/app/content.rs
+index 47b8d76..58d9bc4 100644
+--- a/rust-modules/src/app/content.rs
++++ b/rust-modules/src/app/content.rs
+@@ -389,7 +389,138 @@ fn drain_taken_held_feature(
+     );
+ }
+ 
++// All state is owned by the UI thread, not by the metadata worker. The original film
++/// remains the final intent; no pre-roll is re-entered for an auto-advance.
++struct Mp72CinemaPending {
++    entry: EntryId,
++    generation: u32,
++    deadline: std::time::Instant,
++    receiver: std::sync::mpsc::Receiver<Vec<plx_screens::registry::PlayIntent>>,
++}
++struct Mp72CinemaRun {
++    generation: u32,
++    sid: plx_plex::plex::ServerId,
++    current: String,
++    remaining: std::collections::VecDeque<plx_screens::registry::PlayIntent>,
++    feature: plx_screens::registry::PlayIntent,
++}
++std::thread_local! {
++    static MP72_PENDING: std::cell::RefCell<Option<Mp72CinemaPending>> = const { std::cell::RefCell::new(None) };
++    static MP72_RUN: std::cell::RefCell<Option<Mp72CinemaRun>> = const { std::cell::RefCell::new(None) };
++}
++pub(super) fn mp72_cancel_cinema() {
++    MP72_PENDING.with(|s| { s.borrow_mut().take(); });
++    MP72_RUN.with(|s| { s.borrow_mut().take(); });
++}
++fn mp72_prepare_cinema(play: &plx_screens::registry::PlayIntent, resume: i64, entry: EntryId) -> bool {
++    use plx_screens::registry::PlayIntent;
++    mp72_cancel_cinema();
++    if plx_base::paths::app_id() != "com.beb.plxnative.mp7" || resume != 0 { return false; }
++    let count = plx_data::pms::mp72_cinema_count();
++    if count == 0 { return false; }
++    let (sid, rk) = match play {
++        PlayIntent::Item { sid, rk, show_rk, context, .. } if show_rk.is_empty()
++            && !plx_data::metadata::context_omits_queue_continuous(context) => (*sid, rk.clone()),
++        PlayIntent::Movie { item, .. } if item.kind == plx_data::pms::KIND_MOVIE => (item.sid, item.rk.clone()),
++        _ => return false,
++    };
++    let Some(client) = plx_plex::plex::client_for(sid) else { return false };
++    let generation = plx_plex::plex::session::current_snapshot().generation;
++    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
++    let (sender, receiver) = std::sync::mpsc::channel();
++    if !plx_base::task::spawn_small("mp72-cinema", move || {
++        let find = || -> Option<Vec<PlayIntent>> {
++            let item = client.metadata_background(&rk)?;
++            if item.kind != "movie" || item.library_section_id <= 0 { return None; }
++            let mut candidates = client.section_items_query(&plx_plex::plex::SectionQuery {
++                section_key: item.library_section_id, sort: "originallyAvailableAt:desc", filters: &[],
++                start: 0, size: 36, include_meta: false })?.metadata;
++            // Pseudo-random shuffle of a recent film pool. No external service or account required.
++            let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
++                .unwrap_or_default().as_nanos() as u64 | 1;
++            for i in (1..candidates.len()).rev() {
++                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
++                candidates.swap(i, seed as usize % (i + 1));
++            }
++            let mut found = Vec::new();
++            let mut seen = std::collections::HashSet::new();
++            for candidate in candidates.into_iter().take(24) {
++                if std::time::Instant::now() >= deadline || found.len() >= usize::from(count)
++                    || plx_plex::plex::session::current_snapshot().generation != generation { break; }
++                if candidate.rating_key == rk || candidate.kind != "movie" { continue; }
++                let Some(extras) = client.extras(&candidate.rating_key) else { continue };
++                let Some((clip, version)) = plx_data::pms::mp72_cinema_trailer(&extras.metadata) else { continue };
++                if !seen.insert(clip.rk.clone()) { continue; }
++                found.push(PlayIntent::Item { sid, rk: clip.rk, part: clip.part, vcodec: clip.vcodec,
++                    acodec: clip.acodec, title: clip.title, context: plx_data::metadata::MP72_CINEMA_CONTEXT.into(),
++                    version, show_rk: String::new() });
++                // Return the clips already obtained before the deadline, not a blocking full scan.
++            }
++            Some(found)
++        };
++        let _ = sender.send(find().unwrap_or_default());
++    }) { return false }
++    MP72_PENDING.with(|s| *s.borrow_mut() = Some(Mp72CinemaPending { entry, generation, deadline, receiver }));
++    true
++}
++fn mp72_cinema_ready(app: &App) -> bool {
++    use std::sync::mpsc::TryRecvError;
++    MP72_PENDING.with(|s| {
++        let mut slot = s.borrow_mut();
++        let Some(pending) = slot.as_ref() else { return true };
++        if !holds_input(&app.pages, pending.entry)
++            || plx_plex::plex::session::current_snapshot().generation != pending.generation {
++            slot.take();
++            HELD_FEATURE.with(|held| { held.borrow_mut().take(); });
++            return false;
++        }
++        let generation = pending.generation;
++        let clips = match pending.receiver.try_recv() {
++            Ok(clips) => clips,
++            Err(TryRecvError::Empty) if std::time::Instant::now() < pending.deadline => return false,
++            _ => Vec::new(),
++        };
++        slot.take();
++        if !clips.is_empty() {
++            HELD_FEATURE.with(|held| {
++                let mut held = held.borrow_mut();
++                let Some(held) = held.as_mut() else { return };
++                let mut remaining = std::collections::VecDeque::from(clips);
++                let Some(first) = remaining.pop_front() else { return };
++                if let plx_screens::registry::PlayIntent::Item { sid, rk, .. } = &first {
++                    MP72_RUN.with(|s| *s.borrow_mut() = Some(Mp72CinemaRun {
++                        generation, sid: *sid, current: rk.clone(), remaining, feature: held.play.clone() }));
++                    held.play = first;
++                }
++            });
++        }
++        true
++    })
++}
++pub(super) fn mp72_advance_cinema(ps: &mut plx_media::route::PlaybackSession,
++    pa: &mut plx_media::player::adapter::PlayerAdapter,
++    pages: &mut plx_ui::dispatch::Dispatcher<bridge::AppHost>,
++    bridge: &mut bridge::Bridge<'_>, skip_all: bool) -> bool {
++    use plx_screens::registry::PlayIntent;
++    let Some(mut run) = MP72_RUN.with(|s| s.borrow_mut().take()) else { return false };
++    if run.generation != plx_plex::plex::session::current_snapshot().generation
++        || plx_media::route::mp72_cinema_request(ps) != Some((run.sid, run.current.as_str())) {
++        return false;
++    }
++    if !plx_media::player::stop_for_replacement(ps, pa) { return false; }
++    if skip_all { run.remaining.clear(); }
++    while let Some(next) = run.remaining.pop_front() {
++        if request_play_intent(ps, bridge.metadata_mut(), &next) {
++            if let PlayIntent::Item { rk, .. } = next { run.current = rk; }
++            MP72_RUN.with(|s| *s.borrow_mut() = Some(run));
++            return start_playback(ps, pa, 0, super::playback::Origin::Unchanged, HUD_LINGER_MS, None, pages, bridge);
++        }
++    }
++    request_play_intent(ps, bridge.metadata_mut(), &run.feature)
++        && start_playback(ps, pa, 0, super::playback::Origin::Unchanged, HUD_LINGER_MS, None, pages, bridge)
++}
+ fn drain_held_feature(app: &mut App) {
++    if !mp72_cinema_ready(app) { return; }
+     if HELD_FEATURE.with(|slot| slot.borrow().is_none()) {
+         return;
+     }
+@@ -652,7 +783,13 @@ mod held_feature_tests {
+ pub(crate) fn content_requests(app: &mut App, fr: &mut Frame) {
+     halt_preview_off_its_page(app);
+     drain_held_feature(app);
+-    let bridge = app.runtime.bridge(&mut app.bridge);
++    let mut bridge = app.runtime.bridge(&mut app.bridge);
++    if plx_media::route::mp72_cinema_request(&app.player.session).is_some()
++        && plx_media::player::state(&app.player.session) == plx_media::player::PlaybackState::Error
++        && super::bridge::player(&app.pages).is_some() {
++        let _ = mp72_advance_cinema(&mut app.player.session, &mut app.adapters.player,
++            &mut app.pages, &mut bridge, true);
++    }
+     fr.ctrl = plx_appkit::player_hud::slot_with_preferences(&app.player.session,
+         bridge.metadata_view(), bridge.marker_preferences(), bridge.room_allows());
+ }
+@@ -782,6 +919,11 @@ fn content_command(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, reques
+                     return AppCommandOutcome::Refused;
+                 }
+                 app.theme_music.stop_immediate();
++                if mp72_prepare_cinema(&play, resume_ns, entry) {
++                    halt_screen_preview(app);
++                    hold_feature(play, resume_ns, Some(ret));
++                    return AppCommandOutcome::Completed;
++                }
+                 let mounted = bridge::player(&app.pages).is_some();
+                 if !clear_engine_for_play(&mut app.player.session, &mut app.adapters.player, mounted) {
+                     hold_feature(play, resume_ns, Some(ret));
+diff --git a/rust-modules/src/app/diagnostics.rs b/rust-modules/src/app/diagnostics.rs
+index 4c6a015..af2fed7 100644
+--- a/rust-modules/src/app/diagnostics.rs
++++ b/rust-modules/src/app/diagnostics.rs
+@@ -493,7 +493,7 @@ fn header(ps: &plx_media::route::PlaybackSession, d: &plx_media::player::Diag, n
+             plx_os::devcaps::dv::capability().compact_display(),
+             &vh.to_string(),
+             &os,
+-            plx_plex::plex::identity::PRODUCT,
++            if plx_base::paths::app_id() == "com.beb.plxnative.mp7" { "MP72 Media V6" } else { plx_plex::plex::identity::PRODUCT },
+             plx_plex::plex::identity::version(),
+             &vw.to_string(),
+         ),
+@@ -785,6 +785,8 @@ fn pipeline_rows(ps: &plx_media::route::PlaybackSession, d: &plx_media::player::
+         // Source/route declarations above are known. Feed and sink measurements are not.
+         let unknown = plx_os::i18n::msg::browse_diagnostics_unknown();
+         let picture = d.observed.raster.map(|(w,h)| format!("Native report: {w}×{h}"))
++            .or_else(|| plx_media::route::stream_video(ps).filter(|v| v.width > 0 && v.height > 0)
++                .map(|v| format!("Source: {}×{} (declared)", v.width, v.height)))
+             .unwrap_or_else(|| unknown.to_owned());
+         let timeline = d.observed.position_ns.map(|p| {
+             let time = |ns: i64| { let sec = ns.max(0) / 1_000_000_000;
+diff --git a/rust-modules/src/app/playback.rs b/rust-modules/src/app/playback.rs
+index 23e3c2c..799b1ce 100644
+--- a/rust-modules/src/app/playback.rs
++++ b/rust-modules/src/app/playback.rs
+@@ -1497,6 +1497,7 @@ pub(crate) fn exit_player(
+     refresh_hubs: &mut bool,
+     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+ ) {
++    super::content::mp72_cancel_cinema();
+     // The channel the viewer is leaving, named before the stop retires the request: the page they return to seats it.
+     let left = plx_media::route::live_request(&player.session).map(|(sid, tune)| (sid, tune.dvr.clone(), tune.channel.clone()));
+     stop_player_resources(player, pa, repause_at, pages);
+@@ -1705,6 +1706,7 @@ pub(crate) fn finish_playback(
+     player.session.finish_metric_request(
+         plx_media::player::attempt_metrics::RequestOutcome::Ended);
+     pa.sync_request_metrics(&mut player.session);
++    if super::content::mp72_advance_cinema(&mut player.session, pa, pages, bridge, false) { return true; }
+     if plx_media::route::next_episode_mode() != plx_media::route::NextEpisodeMode::Off {
+         let had_nav = pages.has_pending_navigation();
+         match play_up_next_inner(&mut player.session, pa, HUD_LINGER_MS, pages, bridge) {
+@@ -2088,6 +2090,7 @@ pub(crate) fn perform_hud_command(
+             return;
+         }
+         HudCommand::Next => {
++            if super::content::mp72_advance_cinema(&mut player.session, pa, pages, bridge, false) { return; }
+             queue_transport::step(&mut player.session, pa, QueueStep::Next, pages, bridge);
+             return;
+         }
+@@ -2855,6 +2858,9 @@ fn perform_skip_prompt(player: &mut plx_media::player::machine::Player,
+     if plx_media::player::server_stop_applies(&player.session) || !bridge.room_allows().skip {
+         return false;
+     }
++    if pr.action == SkipAction::SkipCinema {
++        return super::content::mp72_advance_cinema(&mut player.session, pa, pages, bridge, true);
++    }
+     bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::MarkSkipped(pr.marker));
+             plx_telemetry::diag::event(plx_telemetry::diag::schema::DiagEvent::FeatureUsed {
+                 feature: match pr.kind {
+@@ -2876,6 +2882,7 @@ fn perform_skip_prompt(player: &mut plx_media::player::machine::Player,
+                     false
+                 }
+                 // a `final` credits segment: skipping it IS finishing the item
++                SkipAction::SkipCinema => false, // handled before marker/telemetry writes
+                 SkipAction::Finish => {
+                     player.session.finished = true;
+                     let _ = finish_playback(player, pa, repause_at, refresh_hubs, pages, bridge);
+@@ -3464,6 +3471,7 @@ mod commit_track_pair_tests {
+                 ),
+                 certified_dolby_vision: None,
+                 certified_subtitle_source: None,
++                client_embedded_overlay: false,
+             })
+         }
+     }
